@@ -1,19 +1,67 @@
 """透明代理转发器"""
 
 from __future__ import annotations
-import httpx
+import asyncio
 import json
+import logging
+import math
 import time
 import uuid
-import logging
 
-from config import UPSTREAM_BASE_URL, UPSTREAM_API_KEY, UPSTREAM_TIMEOUT, calculate_cost
+import httpx
+
+import config
+from config import calculate_cost_micros
 from tracker.db import log_call
 
 logger = logging.getLogger(__name__)
 
 ALLOWED_PREFIXES = ("chat", "completions", "embeddings", "models", "images", "moderations")
 
+# 请求头：逐跳头 + 由代理自己重建的头 + 所有 x-sentinel-*（绝不转发给上游）
+_STRIP_REQUEST_HEADERS = {
+    "host", "authorization", "content-length", "connection", "keep-alive",
+    "transfer-encoding", "upgrade", "te", "trailer",
+    "proxy-authorization", "proxy-authenticate", "accept-encoding",
+}
+# 响应头：逐跳头 + 与解码后的 body 不再匹配的头（httpx 已自动解压）
+_STRIP_RESPONSE_HEADERS = {
+    "content-length", "content-encoding", "connection", "keep-alive",
+    "transfer-encoding", "upgrade", "te", "trailer",
+    "proxy-authorization", "proxy-authenticate",
+}
+
+# 单个 SSE 帧缓冲上限，防止异常上游把内存撑爆
+_MAX_FRAME_BYTES = 4 * 1024 * 1024
+
+_client: httpx.AsyncClient | None = None
+_client_loop = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    """复用同一个 httpx 客户端（连接池）；跨事件循环时重建。"""
+    global _client, _client_loop
+    loop = asyncio.get_running_loop()
+    if _client is None or _client.is_closed or _client_loop is not loop:
+        _client = httpx.AsyncClient(timeout=config.UPSTREAM_TIMEOUT)
+        _client_loop = loop
+    return _client
+
+
+async def close_client() -> None:
+    global _client, _client_loop
+    if _client is not None and not _client.is_closed:
+        try:
+            await _client.aclose()
+        except Exception:  # pragma: no cover - 关闭失败不影响主流程
+            logger.warning("关闭上游客户端失败", exc_info=True)
+    _client = None
+    _client_loop = None
+
+
+# ============================================================
+# 入口
+# ============================================================
 
 async def forward_request(
     method: str,
@@ -26,139 +74,399 @@ async def forward_request(
     request_id = str(uuid.uuid4())[:8]
     start = time.time()
 
-    url = f"{UPSTREAM_BASE_URL}{path}"
+    url = f"{config.UPSTREAM_BASE_URL}{path}"
     if query_params:
         url += f"?{query_params}"
 
-    fwd_headers = {
-        k: v for k, v in headers.items()
-        if k.lower() not in ("host", "authorization", "content-length")
-    }
-    if UPSTREAM_API_KEY:
-        fwd_headers["authorization"] = f"Bearer {UPSTREAM_API_KEY}"
-
+    fwd_headers = _prepare_request_headers(headers)
     model = _get_model(body)
     is_stream = _is_stream(body)
 
-    try:
-        async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT) as client:
-            if is_stream:
-                result = await _forward_stream(client, method, url, fwd_headers, body)
-            else:
-                result = await _forward_normal(client, method, url, fwd_headers, body)
-    except Exception as e:
-        logger.error(f"转发失败: {e}")
+    client = _get_client()
+
+    if is_stream:
+        upstream_body, want_usage = _prepare_stream_body(body)
+        try:
+            req = client.build_request(method, url, headers=fwd_headers, content=upstream_body)
+            resp = await client.send(req, stream=True)
+        except Exception as e:
+            logger.error("转发失败: %s", e)
+            return _error_result(str(e), model, request_id)
+
         return {
-            "status_code": 502,
-            "headers": {},
-            "body": json.dumps({"error": str(e)}).encode(),
-            "is_stream": is_stream,
+            "status_code": resp.status_code,
+            "headers": _filter_response_headers(resp.headers),
+            "is_stream": True,
+            # 真正的流式：边收边发，调用记录在流结束后落库
+            "stream": _stream_and_track(
+                resp, request_id=request_id, path=path, project=project,
+                model_hint=model, want_usage=want_usage,
+                prompt_text=_extract_prompt_text(body), start=start,
+            ),
             "model": model,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "error": str(e),
+            "request_id": request_id,
         }
 
-    latency = int((time.time() - start) * 1000)
-    cost_usd = calculate_cost(
-        result.get("model") or model or "default",
-        result.get("input_tokens", 0),
-        result.get("output_tokens", 0),
-    )
+    try:
+        resp = await client.request(method, url, headers=fwd_headers, content=body)
+    except Exception as e:
+        logger.error("转发失败: %s", e)
+        return _error_result(str(e), model, request_id)
 
+    result = _parse_normal_response(resp)
+    latency = int((time.time() - start) * 1000)
+    final_model = result.get("model") or model or "unknown"
+    cost_micros = calculate_cost_micros(
+        final_model, result.get("input_tokens", 0), result.get("output_tokens", 0)
+    )
     await log_call(
-        model=result.get("model") or model or "unknown",
+        model=final_model,
         endpoint=path,
         input_tokens=result.get("input_tokens", 0),
         output_tokens=result.get("output_tokens", 0),
-        cost_usd=cost_usd,
+        cost_micros=cost_micros,
+        usage_source=result.get("usage_source", ""),
         latency_ms=latency,
         status_code=result["status_code"],
         project=project,
         request_id=request_id,
         error_msg=result.get("error", ""),
     )
-
-    result["cost_usd"] = cost_usd
+    result["cost_micros"] = cost_micros
+    result["cost_usd"] = cost_micros / config.MICROS
     result["request_id"] = request_id
     result["latency_ms"] = latency
     return result
 
 
-async def _forward_normal(client, method, url, headers, body):
-    resp = await client.request(method, url, headers=headers, content=body)
+def _error_result(error: str, model: str, request_id: str) -> dict:
+    """502 只回笼统错误，细节只进日志（避免泄露上游 URL 等内部信息）。"""
+    return {
+        "status_code": 502,
+        "headers": {"content-type": "application/json"},
+        "body": json.dumps({"error": "上游请求失败"}).encode(),
+        "is_stream": False,
+        "model": model,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usage_source": "",
+        "cost_micros": 0,
+        "cost_usd": 0.0,
+        "request_id": request_id,
+        "error": error,
+    }
+
+
+# ============================================================
+# 非流式
+# ============================================================
+
+def _parse_normal_response(resp: httpx.Response) -> dict:
     resp_body = resp.content
     input_t = output_t = 0
     model = ""
+    usage_source = ""
     if resp.status_code == 200 and resp_body:
         try:
             data = json.loads(resp_body)
-            model = data.get("model", "")
-            usage = data.get("usage", {})
-            input_t = usage.get("prompt_tokens", 0)
-            output_t = usage.get("completion_tokens", 0)
-        except json.JSONDecodeError:
+            if isinstance(data, dict):
+                model = data.get("model", "") or ""
+                usage = data.get("usage") or {}
+                if isinstance(usage, dict) and usage:
+                    input_t = usage.get("prompt_tokens", 0) or 0
+                    output_t = usage.get("completion_tokens", 0) or 0
+                    usage_source = "upstream"
+        except (json.JSONDecodeError, UnicodeDecodeError):
             pass
     return {
         "status_code": resp.status_code,
-        "headers": dict(resp.headers),
+        "headers": _filter_response_headers(resp.headers),
         "body": resp_body,
         "is_stream": False,
         "model": model,
         "input_tokens": input_t,
         "output_tokens": output_t,
+        "usage_source": usage_source,
         "error": "" if resp.status_code < 400 else f"HTTP {resp.status_code}",
     }
 
 
-async def _forward_stream(client, method, url, headers, body):
-    chunks = []
-    input_t = output_t = 0
-    model = ""
-    status_code = 200
-    resp_headers = {}
+# ============================================================
+# 流式
+# ============================================================
 
-    async with client.stream(method, url, headers=headers, content=body) as resp:
-        status_code = resp.status_code
-        resp_headers = dict(resp.headers)
+class _StreamState:
+    def __init__(self) -> None:
+        self.model = ""
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.usage_seen = False
+        self.completion_parts: list[str] = []
+
+
+async def _stream_and_track(
+    resp: httpx.Response,
+    *,
+    request_id: str,
+    path: str,
+    project: str,
+    model_hint: str,
+    want_usage: bool,
+    prompt_text: str,
+    start: float,
+):
+    """边收边发的 async generator；流结束后记录用量与成本。"""
+    state = _StreamState()
+    buffer = b""
+    error = ""
+    status_code = resp.status_code
+    try:
         async for chunk in resp.aiter_bytes():
-            chunks.append(chunk)
-            if b'"usage"' in chunk:
-                try:
-                    text = chunk.decode("utf-8", errors="ignore")
-                    for line in text.split("\n"):
-                        if line.startswith("data: ") and line != "data: [DONE]":
-                            data = json.loads(line[6:])
-                            usage = data.get("usage", {})
-                            if usage:
-                                input_t = usage.get("prompt_tokens", 0)
-                                output_t = usage.get("completion_tokens", 0)
-                            if not model:
-                                model = data.get("model", "")
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
+            buffer += chunk
+            while b"\n\n" in buffer:
+                frame, buffer = buffer.split(b"\n\n", 1)
+                out = _handle_frame(frame + b"\n\n", state, want_usage)
+                if out:
+                    yield out
+            if len(buffer) > _MAX_FRAME_BYTES:
+                logger.warning("SSE 帧超过 %d 字节，放弃解析并原样透传", _MAX_FRAME_BYTES)
+                yield buffer
+                buffer = b""
+        if buffer:
+            # 残帧（上游未以 \n\n 结尾）：只做解析，原样透传
+            _handle_frame(buffer, state, want_usage)
+            yield buffer
+    except Exception as exc:  # 上游中途断开
+        error = str(exc)
+        logger.error("流式转发中断: %s", exc)
+    finally:
+        try:
+            await resp.aclose()
+        except Exception:
+            logger.warning("关闭上游流失败", exc_info=True)
+        await _finalize_stream(
+            state, request_id=request_id, path=path, project=project,
+            model_hint=model_hint, prompt_text=prompt_text, start=start,
+            status_code=status_code, error=error,
+        )
 
+
+async def _finalize_stream(
+    state: _StreamState,
+    *,
+    request_id: str,
+    path: str,
+    project: str,
+    model_hint: str,
+    prompt_text: str,
+    start: float,
+    status_code: int,
+    error: str,
+) -> None:
+    input_t, output_t = state.input_tokens, state.output_tokens
+    usage_source = "upstream"
+    if not state.usage_seen:
+        if status_code < 400:
+            # 上游始终没给 usage：本地估算，并明确标记为 estimated
+            input_t = estimate_tokens(prompt_text)
+            output_t = estimate_tokens("".join(state.completion_parts))
+            usage_source = "estimated"
+        else:
+            input_t = output_t = 0
+            usage_source = ""
+    model = state.model or model_hint or "unknown"
+    latency = int((time.time() - start) * 1000)
+    cost_micros = calculate_cost_micros(model, input_t, output_t)
+    try:
+        await log_call(
+            model=model,
+            endpoint=path,
+            input_tokens=input_t,
+            output_tokens=output_t,
+            cost_micros=cost_micros,
+            usage_source=usage_source,
+            latency_ms=latency,
+            status_code=status_code,
+            project=project,
+            request_id=request_id,
+            error_msg=error or ("" if status_code < 400 else f"HTTP {status_code}"),
+        )
+    except Exception:
+        logger.exception("记录流式调用失败")
+
+
+def _handle_frame(raw: bytes, state: _StreamState, want_usage: bool) -> bytes | None:
+    """解析一帧并累积用量；返回需要转发给客户端的字节（None 表示剥离）。"""
+    parsed = _parse_sse_frame(raw)
+    if parsed is None:
+        return raw
+    data, _is_done = parsed
+    if not isinstance(data, dict):
+        return raw
+
+    usage = data.get("usage")
+    if isinstance(usage, dict) and usage:
+        state.input_tokens = usage.get("prompt_tokens", state.input_tokens) or 0
+        state.output_tokens = usage.get("completion_tokens", state.output_tokens) or 0
+        state.usage_seen = True
+
+    model = data.get("model")
+    if model and not state.model:
+        state.model = model
+
+    for choice in data.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") or {}
+        message = choice.get("message") or {}
+        for container in (delta, message):
+            content = container.get("content") if isinstance(container, dict) else None
+            if isinstance(content, str):
+                state.completion_parts.append(content)
+
+    if not want_usage and _is_usage_only(data):
+        return None
+    return raw
+
+
+def _is_usage_only(data: dict) -> bool:
+    """只带 usage、choices 为空的帧（include_usage 注入后上游会多发这么一帧）。"""
+    if not isinstance(data.get("usage"), dict):
+        return False
+    return not data.get("choices")
+
+
+def _parse_sse_frame(raw: bytes):
+    """返回 (data 对象或 '[DONE]', is_done)；无法解析时返回 None。"""
+    try:
+        text = raw.decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    payloads = []
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        if line.startswith("data:"):
+            payloads.append(line[5:].strip())
+    if not payloads:
+        return None
+    payload = "\n".join(payloads)
+    if payload.strip() == "[DONE]":
+        return ("[DONE]", True)
+    try:
+        return (json.loads(payload), False)
+    except json.JSONDecodeError:
+        return None
+
+
+def _prepare_stream_body(body: bytes) -> tuple[bytes, bool]:
+    """总是向上游注入 stream_options.include_usage=true（覆盖客户端显式 false）。
+
+    返回 (发往上游的 body, 客户端是否请求了 usage)。
+    """
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body, False
+    if not isinstance(data, dict):
+        return body, False
+    so = data.get("stream_options")
+    want_usage = isinstance(so, dict) and so.get("include_usage") is True
+    merged = dict(so) if isinstance(so, dict) else {}
+    merged["include_usage"] = True
+    data["stream_options"] = merged
+    return json.dumps(data).encode("utf-8"), want_usage
+
+
+# ============================================================
+# 估算与工具函数
+# ============================================================
+
+_encoder = None
+_encoder_tried = False
+
+
+def _get_encoder():
+    global _encoder, _encoder_tried
+    if not _encoder_tried:
+        _encoder_tried = True
+        try:
+            import tiktoken  # 可选依赖，缺失或不可用时回退到字符估算
+            _encoder = tiktoken.get_encoding("cl100k_base")
+        except Exception:
+            _encoder = None
+    return _encoder
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    enc = _get_encoder()
+    if enc is not None:
+        try:
+            return len(enc.encode(text))
+        except Exception:
+            pass
+    return max(1, math.ceil(len(text) / 4))
+
+
+def _extract_prompt_text(body: bytes) -> str:
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    parts: list[str] = []
+    for msg in data.get("messages") or []:
+        if isinstance(msg, dict):
+            parts.append(_content_to_text(msg.get("content")))
+    for key in ("prompt", "input"):
+        value = data.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+    return "\n".join(p for p in parts if p)
+
+
+def _content_to_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                out.append(item["text"])
+        return " ".join(out)
+    return ""
+
+
+def _prepare_request_headers(headers: dict) -> dict:
+    out = {}
+    for k, v in dict(headers).items():
+        lk = k.lower()
+        if lk in _STRIP_REQUEST_HEADERS or lk.startswith("x-sentinel-"):
+            continue
+        out[k] = v
+    if config.UPSTREAM_API_KEY:
+        out["authorization"] = f"Bearer {config.UPSTREAM_API_KEY}"
+    return out
+
+
+def _filter_response_headers(headers) -> dict:
     return {
-        "status_code": status_code,
-        "headers": resp_headers,
-        "body": b"".join(chunks),
-        "is_stream": True,
-        "model": model,
-        "input_tokens": input_t,
-        "output_tokens": output_t,
-        "error": "",
+        k: v for k, v in dict(headers).items()
+        if k.lower() not in _STRIP_RESPONSE_HEADERS
     }
 
 
 def _get_model(body: bytes) -> str:
     try:
         return json.loads(body).get("model", "")
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
         return ""
 
 
 def _is_stream(body: bytes) -> bool:
     try:
         return json.loads(body).get("stream", False) is True
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
         return False

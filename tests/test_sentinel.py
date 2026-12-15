@@ -25,6 +25,10 @@ NEEDS_REAL_API = bool(BAILIAN_KEY)
 # 代理地址
 PROXY_BASE = "http://localhost:8000"
 
+# 管理接口需要 Bearer Token（未配置 SENTINEL_ADMIN_TOKEN 时管理接口一律 403）
+ADMIN_TOKEN = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
+ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"} if ADMIN_TOKEN else {}
+
 
 def get_client(via_proxy: bool = True):
     """创建 OpenAI 客户端"""
@@ -84,7 +88,7 @@ class TestProxy:
         time.sleep(0.5)
 
         import httpx
-        resp = httpx.get(f"{PROXY_BASE}/sentinel/stats?project=default&days=1")
+        resp = httpx.get(f"{PROXY_BASE}/sentinel/stats?project=default&days=1", headers=ADMIN_HEADERS)
         data = resp.json()
         assert "by_model" in data
         assert "by_day" in data
@@ -93,7 +97,7 @@ class TestProxy:
     def test_recent_calls(self):
         """测试调用记录"""
         import httpx
-        resp = httpx.get(f"{PROXY_BASE}/sentinel/calls?limit=5")
+        resp = httpx.get(f"{PROXY_BASE}/sentinel/calls?limit=5", headers=ADMIN_HEADERS)
         data = resp.json()
         assert "calls" in data
         assert len(data["calls"]) > 0
@@ -109,11 +113,12 @@ class TestProxy:
         resp = httpx.post(
             f"{PROXY_BASE}/sentinel/budget",
             params={"project": "test-proj", "daily": 10.0, "monthly": 100.0},
+            headers=ADMIN_HEADERS,
         )
         assert resp.status_code == 200
 
         # 查询预算
-        resp = httpx.get(f"{PROXY_BASE}/sentinel/budget?project=test-proj")
+        resp = httpx.get(f"{PROXY_BASE}/sentinel/budget?project=test-proj", headers=ADMIN_HEADERS)
         data = resp.json()
         assert data["daily_limit"] == 10.0
 

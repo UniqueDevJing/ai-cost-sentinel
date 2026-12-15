@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import asyncio
+import hmac
 import logging
 from contextlib import asynccontextmanager
 
@@ -9,24 +10,41 @@ from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import Response, StreamingResponse, JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
-from config import ADMIN_TOKEN, BUDGET_MODE
+import config
+from config import get_unpriced_stats
 from tracker.db import (
     init_db, get_stats, get_recent_calls, get_budget, setup_budget,
-    export_csv, get_daily_cost, get_monthly_cost,
+    export_csv, get_daily_cost_micros, get_monthly_cost_micros,
 )
-from proxy.forwarder import forward_request, ALLOWED_PREFIXES
-from alerter.budget import check_and_alert
+from proxy.forwarder import forward_request, ALLOWED_PREFIXES, close_client
+from alerter.budget import check_and_alert, close_client as close_alert_client
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 security = HTTPBearer(auto_error=False)
 
+MICROS = config.MICROS
+
+# 保住后台任务引用，避免被 GC 提前回收
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _fire_alert(project: str) -> None:
+    try:
+        task = asyncio.create_task(check_and_alert(project))
+    except RuntimeError:  # 事件循环正在关闭
+        return
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
 
 async def verify_admin(creds: HTTPAuthorizationCredentials = Depends(security)):
-    if not ADMIN_TOKEN:
-        return True
-    if creds is None or creds.credentials != ADMIN_TOKEN:
+    token = config.ADMIN_TOKEN
+    if not token:
+        # 未配置管理令牌时一律拒绝，不静默放行
+        raise HTTPException(status_code=403, detail="未配置 SENTINEL_ADMIN_TOKEN，管理接口已禁用")
+    if creds is None or not hmac.compare_digest(creds.credentials, token):
         raise HTTPException(status_code=403, detail="访问被拒绝")
     return True
 
@@ -34,12 +52,32 @@ async def verify_admin(creds: HTTPAuthorizationCredentials = Depends(security)):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    if not config.ADMIN_TOKEN:
+        logger.warning(
+            "未配置 SENTINEL_ADMIN_TOKEN：/sentinel/stats、/calls、/budget、/export/csv 等管理接口将一律返回 403"
+        )
+    if not config.PROJECTS_MAP:
+        logger.warning(
+            "未配置凭证→项目映射（SENTINEL_PROJECTS / SENTINEL_PROJECTS_FILE）：所有请求归入 default 项目，客户端自报的 x-sentinel-project 会被忽略"
+        )
+    if config.BUDGET_MODE != "reject":
+        logger.warning("SENTINEL_BUDGET_MODE=%s：超预算只告警不拦截", config.BUDGET_MODE)
     logger.info("AI Cost Sentinel 启动")
     yield
+    await close_client()
+    await close_alert_client()
     logger.info("AI Cost Sentinel 关闭")
 
 
 app = FastAPI(title="AI Cost Sentinel", version="0.3.0", lifespan=lifespan)
+
+
+async def _stream_with_alert(generator, project: str):
+    try:
+        async for chunk in generator:
+            yield chunk
+    finally:
+        _fire_alert(project)
 
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
@@ -47,30 +85,38 @@ async def proxy_v1(request: Request, path: str):
     if not any(path.startswith(p) for p in ALLOWED_PREFIXES):
         return JSONResponse(status_code=404, content={"error": f"路径 /{path} 不被支持"})
     body = await request.body()
-    project = request.headers.get("x-sentinel-project", "default")
-    if not project.replace("-", "").isalnum():
-        return JSONResponse(status_code=400, content={"error": "项目名只能包含字母、数字和横线"})
 
-    if BUDGET_MODE == "reject":
+    # 项目身份只从凭证解析，忽略客户端自报的 x-sentinel-project
+    project = config.resolve_project(request.headers)
+    if project is None:
+        return JSONResponse(status_code=401, content={"error": "凭证无效或未映射到任何项目"})
+    if request.headers.get("x-sentinel-project"):
+        logger.debug("忽略客户端自报的 x-sentinel-project 请求头")
+
+    if config.BUDGET_MODE == "reject":
         budget = await get_budget(project)
-        daily = await get_daily_cost(project)
-        monthly = await get_monthly_cost(project)
-        if budget["daily_limit"] > 0 and daily >= budget["daily_limit"]:
+        daily = await get_daily_cost_micros(project)
+        monthly = await get_monthly_cost_micros(project)
+        if budget["daily_limit_micros"] > 0 and daily >= budget["daily_limit_micros"]:
             return JSONResponse(
-                status_code=429,
+                status_code=422,
                 content={
-                    "error": "日预算已耗尽",
-                    "daily_cost": round(daily, 4),
+                    "error": "预算超限：日预算已耗尽，请求被拒绝",
+                    "reason": "budget_exceeded",
+                    "scope": "daily",
+                    "daily_cost": round(daily / MICROS, 6),
                     "daily_limit": budget["daily_limit"],
                     "project": project,
                 },
             )
-        if budget["monthly_limit"] > 0 and monthly >= budget["monthly_limit"]:
+        if budget["monthly_limit_micros"] > 0 and monthly >= budget["monthly_limit_micros"]:
             return JSONResponse(
-                status_code=429,
+                status_code=422,
                 content={
-                    "error": "月预算已耗尽",
-                    "monthly_cost": round(monthly, 4),
+                    "error": "预算超限：月预算已耗尽，请求被拒绝",
+                    "reason": "budget_exceeded",
+                    "scope": "monthly",
+                    "monthly_cost": round(monthly / MICROS, 6),
                     "monthly_limit": budget["monthly_limit"],
                     "project": project,
                 },
@@ -86,43 +132,55 @@ async def proxy_v1(request: Request, path: str):
             project=project,
         )
     except Exception as e:
-        logger.error(f"代理失败: {e}")
-        return JSONResponse(status_code=502, content={"error": "代理请求失败", "details": str(e)})
-    # 异步触发预算告警（不阻塞响应）
-    asyncio.create_task(check_and_alert(project))
+        # 细节只进日志，不回给客户端
+        logger.exception("代理失败")
+        return JSONResponse(status_code=502, content={"error": "上游请求失败"})
 
-    if result["is_stream"]:
+    if result.get("stream") is not None:
+        # 真正的流式：边收边发；成本在流结束后才可算出，故不带 x-sentinel-cost
+        headers = dict(result.get("headers") or {})
+        headers.setdefault("content-type", "text/event-stream")
+        headers["cache-control"] = "no-cache"
+        headers["x-sentinel-request-id"] = result["request_id"]
         return StreamingResponse(
-            iter([result["body"]]),
+            _stream_with_alert(result["stream"], project),
             status_code=result["status_code"],
-            headers={
-                "content-type": "text/event-stream",
-                "x-sentinel-cost": str(result["cost_usd"]),
-                "x-sentinel-request-id": result["request_id"],
-                "cache-control": "no-cache",
-            },
+            headers=headers,
         )
+
+    # 异步触发预算告警（不阻塞响应）
+    _fire_alert(project)
+
+    headers = dict(result.get("headers") or {})
+    headers.setdefault("content-type", "application/json")
+    headers["x-sentinel-cost"] = f"{result.get('cost_micros', 0) / MICROS:.6f}"
+    headers["x-sentinel-request-id"] = result["request_id"]
+    if result.get("usage_source"):
+        headers["x-sentinel-usage-source"] = result["usage_source"]
     return Response(
         content=result["body"],
         status_code=result["status_code"],
-        headers={
-            "content-type": "application/json",
-            "x-sentinel-cost": str(result["cost_usd"]),
-            "x-sentinel-request-id": result["request_id"],
-        },
+        headers=headers,
     )
 
 
 @app.get("/sentinel/health")
 async def health():
-    return {"status": "ok", "version": "0.3.0", "budget_mode": BUDGET_MODE}
+    return {
+        "status": "ok",
+        "version": "0.3.0",
+        "budget_mode": config.BUDGET_MODE,
+        "admin_auth": bool(config.ADMIN_TOKEN),
+        "project_mapping": bool(config.PROJECTS_MAP),
+        "unpriced_requests": get_unpriced_stats(),
+    }
 
 
 @app.get("/sentinel/stats")
 async def stats(project: str = "default", days: int = 30, _: bool = Depends(verify_admin)):
     data = await get_stats(project, days)
     budget = await get_budget(project)
-    return {**data, "budget": budget}
+    return {**data, "budget": budget, "unpriced_requests": get_unpriced_stats()}
 
 
 @app.get("/sentinel/calls")
@@ -140,14 +198,16 @@ async def set_budget(project: str = "default", daily: float = 5.0, monthly: floa
 @app.get("/sentinel/budget")
 async def budget_status(project: str = "default", _: bool = Depends(verify_admin)):
     budget = await get_budget(project)
-    daily = await get_daily_cost(project)
-    monthly = await get_monthly_cost(project)
+    daily = await get_daily_cost_micros(project)
+    monthly = await get_monthly_cost_micros(project)
     return {
         **budget,
-        "daily_cost": daily,
-        "monthly_cost": monthly,
-        "daily_pct": round(daily / budget["daily_limit"] * 100, 1) if budget["daily_limit"] > 0 else 0,
-        "monthly_pct": round(monthly / budget["monthly_limit"] * 100, 1) if budget["monthly_limit"] > 0 else 0,
+        "daily_cost_micros": daily,
+        "monthly_cost_micros": monthly,
+        "daily_cost": daily / MICROS,
+        "monthly_cost": monthly / MICROS,
+        "daily_pct": round(daily / budget["daily_limit_micros"] * 100, 1) if budget["daily_limit_micros"] > 0 else 0,
+        "monthly_pct": round(monthly / budget["monthly_limit_micros"] * 100, 1) if budget["monthly_limit_micros"] > 0 else 0,
     }
 
 

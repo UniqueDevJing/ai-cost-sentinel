@@ -28,11 +28,18 @@ python tests/test_sentinel.py
 
 ## Adding Model Pricing
 
-Add entries to `PRICING` in `sentinel-proxy/config.py`:
+Edit `sentinel-proxy/pricing.json`（单位 USD / 1M tokens）：
 
-```python
-"model-id": (input_price, output_price)  # per 1M tokens
+```json
+{
+  "models":   { "model-id": { "input": 1.00, "output": 3.00 } },
+  "prefixes": { "model-id-": { "input": 1.00, "output": 3.00 } },
+  "patterns": [ { "regex": "^model-id-\\d{8}$", "input": 1.00, "output": 3.00 } ]
+}
 ```
+
+匹配顺序：精确键 → 前缀（长的优先）→ 正则。缺价的模型会按零成本记录并计入
+`unpriced_requests`，不会静默使用兜底价。
 
 ## Pull Request
 

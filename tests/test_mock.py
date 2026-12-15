@@ -30,9 +30,22 @@ class TestConfig:
             assert price[1] > 0, f"{model} output price should be > 0"
 
     def test_default_fallback(self):
-        from config import PRICING, calculate_cost
+        """缺价不再静默用 default：按零成本记录并计数。"""
+        import config
+        from config import calculate_cost, get_unpriced_stats, reset_unpriced_stats
+
+        reset_unpriced_stats()
         cost = calculate_cost("nonexistent-model-v42", 1000, 500)
-        assert cost == 1000 * 1.00 / 1e6 + 500 * 3.00 / 1e6
+        assert cost == 0.0
+        stats = get_unpriced_stats()
+        assert stats["total"] == 1
+        assert stats["by_model"]["nonexistent-model-v42"] == 1
+        reset_unpriced_stats()
+
+    def test_pricing_file_loaded(self):
+        from config import PRICING
+        assert "default" not in PRICING, "不应再有静默兜底价"
+        assert "gpt-4o" in PRICING
 
     def test_calculate_cost_gpt4o(self):
         from config import calculate_cost
@@ -52,21 +65,38 @@ class TestConfig:
 
     def test_claude_sonnet_pricing(self):
         from config import PRICING
-        price = PRICING["claude-sonnet-4-6"]
+        price = PRICING["claude-sonnet-4-5"]
         assert price[0] == 3.00
         assert price[1] == 15.00
 
     def test_claude_haiku_pricing(self):
         from config import PRICING
         price = PRICING["claude-haiku-4-5"]
-        assert price[0] == 0.80
-        assert price[1] == 4.00
+        assert price[0] == 1.00
+        assert price[1] == 5.00
 
     def test_claude_opus_pricing(self):
         from config import PRICING
-        price = PRICING["claude-opus-4-7"]
+        price = PRICING["claude-opus-4-1"]
         assert price[0] == 15.00
         assert price[1] == 75.00
+
+    def test_dated_model_matches_prefix(self):
+        from config import calculate_cost
+        # 带日期后缀的模型不再落到 default
+        cost = calculate_cost("gpt-4o-2024-08-06", 1000, 500)
+        assert cost == pytest.approx(1000 * 2.50 / 1e6 + 500 * 10.00 / 1e6)
+
+    def test_provider_prefixed_model(self):
+        from config import calculate_cost
+        cost = calculate_cost("openai/gpt-4o-mini", 1000, 500)
+        assert cost == pytest.approx(1000 * 0.15 / 1e6 + 500 * 0.60 / 1e6)
+
+    def test_cost_is_integer_micros(self):
+        from config import calculate_cost_micros
+        micros = calculate_cost_micros("gpt-4o", 1000, 500)
+        assert isinstance(micros, int)
+        assert micros == 7500
 
 
 # ============================================================

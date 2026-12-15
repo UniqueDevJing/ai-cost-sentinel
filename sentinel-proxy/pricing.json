@@ -1,0 +1,37 @@
+{
+  "_comment": "单位：USD / 1M tokens。键可以是模型名，也可以是 provider/model。匹配顺序：models 精确键 → prefixes 前缀（长的优先）→ patterns 正则（按文件顺序）。没有命中即视为缺价：请求按零成本记录并打 WARNING，不会静默使用兜底价。",
+  "models": {
+    "gpt-4o": { "input": 2.50, "output": 10.00 },
+    "gpt-4o-mini": { "input": 0.15, "output": 0.60 },
+    "gpt-4-turbo": { "input": 10.00, "output": 30.00 },
+    "claude-sonnet-4-5": { "input": 3.00, "output": 15.00 },
+    "claude-opus-4-1": { "input": 15.00, "output": 75.00 },
+    "claude-haiku-4-5": { "input": 1.00, "output": 5.00 },
+    "deepseek-chat": { "input": 0.27, "output": 1.10 },
+    "deepseek-reasoner": { "input": 0.55, "output": 2.19 },
+    "qwen-plus": { "input": 0.80, "output": 2.80 },
+    "qwen-turbo": { "input": 0.30, "output": 0.60 },
+    "qwen-max": { "input": 2.40, "output": 9.60 }
+  },
+  "prefixes": {
+    "gpt-4o-mini-": { "input": 0.15, "output": 0.60 },
+    "gpt-4o-": { "input": 2.50, "output": 10.00 },
+    "gpt-4-turbo-": { "input": 10.00, "output": 30.00 },
+    "claude-sonnet-4-5-": { "input": 3.00, "output": 15.00 },
+    "claude-opus-4-1-": { "input": 15.00, "output": 75.00 },
+    "claude-haiku-4-5-": { "input": 1.00, "output": 5.00 },
+    "deepseek-chat-": { "input": 0.27, "output": 1.10 },
+    "deepseek-reasoner-": { "input": 0.55, "output": 2.19 },
+    "qwen-plus-": { "input": 0.80, "output": 2.80 },
+    "qwen-turbo-": { "input": 0.30, "output": 0.60 },
+    "qwen-max-": { "input": 2.40, "output": 9.60 }
+  },
+  "patterns": [
+    { "regex": "^gpt-4o-mini-\\d{4}-\\d{2}-\\d{2}$", "input": 0.15, "output": 0.60 },
+    { "regex": "^gpt-4o-\\d{4}-\\d{2}-\\d{2}$", "input": 2.50, "output": 10.00 },
+    { "regex": "^gpt-4-turbo-\\d{4}-\\d{2}-\\d{2}$", "input": 10.00, "output": 30.00 },
+    { "regex": "^claude-sonnet-4-5-\\d{8}$", "input": 3.00, "output": 15.00 },
+    { "regex": "^claude-opus-4-1-\\d{8}$", "input": 15.00, "output": 75.00 },
+    { "regex": "^claude-haiku-4-5-\\d{8}$", "input": 1.00, "output": 5.00 }
+  ]
+}

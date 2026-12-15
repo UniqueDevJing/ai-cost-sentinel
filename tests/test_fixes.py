@@ -573,3 +573,31 @@ class TestAlerter:
         await alerter.check_and_alert("p")
         assert len(posts) == 2
         await client.aclose()
+
+
+# ============================================================
+# 上游凭证透传
+# ============================================================
+
+def test_client_key_is_forwarded_when_no_global_upstream_key(monkeypatch):
+    """没配全局上游 Key 时必须透传客户端凭证，否则「自带 Key」模式全部请求会被上游拒绝。"""
+    monkeypatch.setattr(config, "UPSTREAM_API_KEY", "")
+    headers = forwarder._prepare_request_headers({
+        "Authorization": "Bearer sk-client",
+        "X-Sentinel-Project": "evil",
+        "Content-Type": "application/json",
+    })
+    assert headers["authorization"] == "Bearer sk-client"
+    assert not any(k.lower().startswith("x-sentinel-") for k in headers)
+
+
+def test_global_upstream_key_overrides_client_key(monkeypatch):
+    monkeypatch.setattr(config, "UPSTREAM_API_KEY", "sk-global")
+    headers = forwarder._prepare_request_headers({"Authorization": "Bearer sk-client"})
+    assert headers["authorization"] == "Bearer sk-global"
+
+
+def test_no_authorization_header_when_client_sends_none(monkeypatch):
+    monkeypatch.setattr(config, "UPSTREAM_API_KEY", "")
+    headers = forwarder._prepare_request_headers({"Content-Type": "application/json"})
+    assert "authorization" not in {k.lower() for k in headers}

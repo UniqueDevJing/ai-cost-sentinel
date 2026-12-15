@@ -448,6 +448,12 @@ def _prepare_request_headers(headers: dict) -> dict:
         out[k] = v
     if config.UPSTREAM_API_KEY:
         out["authorization"] = f"Bearer {config.UPSTREAM_API_KEY}"
+    else:
+        # 没配全局 Key 时必须透传客户端自带的凭证，否则「自带 Key」模式下
+        # 每个请求都会因为缺少 authorization 而被上游拒绝。
+        client_auth = {k.lower(): v for k, v in dict(headers).items()}.get("authorization")
+        if client_auth:
+            out["authorization"] = client_auth
     return out
 
 

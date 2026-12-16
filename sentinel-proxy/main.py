@@ -18,6 +18,7 @@ from tracker.db import (
 )
 from proxy.forwarder import forward_request, ALLOWED_PREFIXES, close_client
 from alerter.budget import check_and_alert, close_client as close_alert_client
+from alerter.loop_guard import loop_guard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -121,6 +122,25 @@ async def proxy_v1(request: Request, path: str):
                     "project": project,
                 },
             )
+
+    session_id = request.headers.get("x-sentinel-session", "").strip()[:64]
+    loop_hit, hit_count = loop_guard.check_and_record(
+        project=project,
+        session_id=session_id,
+        body=body,
+        limit=config.LOOP_GUARD_LIMIT,
+        window_seconds=config.LOOP_GUARD_WINDOW,
+    )
+    if loop_hit:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": "检测到疑似 Agent 死循环重复请求，已触发熔断止损",
+                "reason": "loop_detected",
+                "hits": hit_count,
+                "project": project,
+            },
+        )
 
     try:
         result = await forward_request(

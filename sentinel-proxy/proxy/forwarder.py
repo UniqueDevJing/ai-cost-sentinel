@@ -79,6 +79,9 @@ async def forward_request(
         url += f"?{query_params}"
 
     fwd_headers = _prepare_request_headers(headers)
+    lower_headers = {k.lower(): str(v).strip() for k, v in dict(headers).items()}
+    feature = lower_headers.get("x-sentinel-feature", "")[:64]
+    session_id = lower_headers.get("x-sentinel-session", "")[:64]
     model = _get_model(body)
     is_stream = _is_stream(body)
 
@@ -102,6 +105,7 @@ async def forward_request(
                 resp, request_id=request_id, path=path, project=project,
                 model_hint=model, want_usage=want_usage,
                 prompt_text=_extract_prompt_text(body), start=start,
+                feature=feature, session_id=session_id,
             ),
             "model": model,
             "request_id": request_id,
@@ -116,17 +120,22 @@ async def forward_request(
     result = _parse_normal_response(resp)
     latency = int((time.time() - start) * 1000)
     final_model = result.get("model") or model or "unknown"
+    cached_t = result.get("cached_tokens", 0)
     cost_micros = calculate_cost_micros(
-        final_model, result.get("input_tokens", 0), result.get("output_tokens", 0)
+        final_model, result.get("input_tokens", 0), result.get("output_tokens", 0), cached_t
     )
     await log_call(
         model=final_model,
         endpoint=path,
         input_tokens=result.get("input_tokens", 0),
         output_tokens=result.get("output_tokens", 0),
+        cached_tokens=cached_t,
         cost_micros=cost_micros,
         usage_source=result.get("usage_source", ""),
         latency_ms=latency,
+        ttft_ms=latency if result["status_code"] == 200 else 0,
+        feature=feature,
+        session_id=session_id,
         status_code=result["status_code"],
         project=project,
         request_id=request_id,
@@ -161,9 +170,19 @@ def _error_result(error: str, model: str, request_id: str) -> dict:
 # 非流式
 # ============================================================
 
+def _extract_cached_tokens(usage: dict) -> int:
+    """兼容 OpenAI (prompt_tokens_details.cached_tokens) 与 DeepSeek (prompt_cache_hit_tokens)。"""
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and details.get("cached_tokens") is not None:
+        return int(details.get("cached_tokens") or 0)
+    if usage.get("prompt_cache_hit_tokens") is not None:
+        return int(usage.get("prompt_cache_hit_tokens") or 0)
+    return 0
+
+
 def _parse_normal_response(resp: httpx.Response) -> dict:
     resp_body = resp.content
-    input_t = output_t = 0
+    input_t = output_t = cached_t = 0
     model = ""
     usage_source = ""
     if resp.status_code == 200 and resp_body:
@@ -175,6 +194,7 @@ def _parse_normal_response(resp: httpx.Response) -> dict:
                 if isinstance(usage, dict) and usage:
                     input_t = usage.get("prompt_tokens", 0) or 0
                     output_t = usage.get("completion_tokens", 0) or 0
+                    cached_t = _extract_cached_tokens(usage)
                     usage_source = "upstream"
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
@@ -186,6 +206,7 @@ def _parse_normal_response(resp: httpx.Response) -> dict:
         "model": model,
         "input_tokens": input_t,
         "output_tokens": output_t,
+        "cached_tokens": cached_t,
         "usage_source": usage_source,
         "error": "" if resp.status_code < 400 else f"HTTP {resp.status_code}",
     }
@@ -200,6 +221,8 @@ class _StreamState:
         self.model = ""
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cached_tokens = 0
+        self.ttft_ms = 0
         self.usage_seen = False
         self.completion_parts: list[str] = []
 
@@ -214,6 +237,8 @@ async def _stream_and_track(
     want_usage: bool,
     prompt_text: str,
     start: float,
+    feature: str = "",
+    session_id: str = "",
 ):
     """边收边发的 async generator；流结束后记录用量与成本。"""
     state = _StreamState()
@@ -222,6 +247,8 @@ async def _stream_and_track(
     status_code = resp.status_code
     try:
         async for chunk in resp.aiter_bytes():
+            if state.ttft_ms == 0 and chunk.strip():
+                state.ttft_ms = max(1, int((time.time() - start) * 1000))
             buffer += chunk
             while b"\n\n" in buffer:
                 frame, buffer = buffer.split(b"\n\n", 1)
@@ -248,6 +275,7 @@ async def _stream_and_track(
             state, request_id=request_id, path=path, project=project,
             model_hint=model_hint, prompt_text=prompt_text, start=start,
             status_code=status_code, error=error,
+            feature=feature, session_id=session_id,
         )
 
 
@@ -262,6 +290,8 @@ async def _finalize_stream(
     start: float,
     status_code: int,
     error: str,
+    feature: str = "",
+    session_id: str = "",
 ) -> None:
     input_t, output_t = state.input_tokens, state.output_tokens
     usage_source = "upstream"
@@ -276,16 +306,20 @@ async def _finalize_stream(
             usage_source = ""
     model = state.model or model_hint or "unknown"
     latency = int((time.time() - start) * 1000)
-    cost_micros = calculate_cost_micros(model, input_t, output_t)
+    cost_micros = calculate_cost_micros(model, input_t, output_t, state.cached_tokens)
     try:
         await log_call(
             model=model,
             endpoint=path,
             input_tokens=input_t,
             output_tokens=output_t,
+            cached_tokens=state.cached_tokens,
             cost_micros=cost_micros,
             usage_source=usage_source,
             latency_ms=latency,
+            ttft_ms=state.ttft_ms,
+            feature=feature,
+            session_id=session_id,
             status_code=status_code,
             project=project,
             request_id=request_id,
@@ -308,6 +342,9 @@ def _handle_frame(raw: bytes, state: _StreamState, want_usage: bool) -> bytes | 
     if isinstance(usage, dict) and usage:
         state.input_tokens = usage.get("prompt_tokens", state.input_tokens) or 0
         state.output_tokens = usage.get("completion_tokens", state.output_tokens) or 0
+        cached = _extract_cached_tokens(usage)
+        if cached:
+            state.cached_tokens = cached
         state.usage_seen = True
 
     model = data.get("model")

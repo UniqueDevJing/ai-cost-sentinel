@@ -19,6 +19,9 @@ WEBHOOK_URL = os.getenv("SENTINEL_WEBHOOK_URL", "")
 BUDGET_MODE = os.getenv("SENTINEL_BUDGET_MODE", "notify_only")  # "reject" | "notify_only"
 # 同一项目同一阈值的告警冷却窗口（秒），避免告警风暴
 ALERT_COOLDOWN = float(os.getenv("SENTINEL_ALERT_COOLDOWN", "3600"))
+# Agent 死循环滑窗熔断：默认 60 秒内同一会话完全相同请求超过 5 次触发 429
+LOOP_GUARD_LIMIT = int(os.getenv("SENTINEL_LOOP_GUARD_LIMIT", "5"))
+LOOP_GUARD_WINDOW = float(os.getenv("SENTINEL_LOOP_GUARD_WINDOW", "60"))
 
 # 价格表外置为 JSON：键为模型名或 provider/model，支持前缀与正则匹配
 PRICING_FILE = os.getenv(
@@ -38,17 +41,22 @@ MICROS = 1_000_000  # 1 USD = 1_000_000 micro-USD
 # 价格表
 # ============================================================
 
-def _parse_price(value) -> tuple[float, float]:
+def _parse_price(value) -> tuple[float, float, float]:
+    cached = None
     if isinstance(value, dict):
         i, o = value.get("input"), value.get("output")
+        cached = value.get("cached_input")
     elif isinstance(value, (list, tuple)) and len(value) == 2:
         i, o = value
+    elif isinstance(value, (list, tuple)) and len(value) == 3:
+        i, o, cached = value
     else:
         raise ValueError(f"无法解析价格条目: {value!r}")
     i, o = float(i), float(o)
-    if i < 0 or o < 0:
+    c = i if cached is None else float(cached)
+    if i < 0 or o < 0 or c < 0:
         raise ValueError(f"价格不能为负: {value!r}")
-    return (i, o)
+    return (i, o, c)
 
 
 def load_pricing(path: str | None = None) -> dict:
@@ -95,7 +103,9 @@ def load_pricing(path: str | None = None) -> dict:
 _PRICING = load_pricing()
 
 # 向后兼容：只包含精确键，值为 (input, output) 元组。注意不再有 "default" 兜底价。
-PRICING: dict[str, tuple[float, float]] = dict(_PRICING["exact"])
+PRICING: dict[str, tuple[float, float]] = {
+    k: (v[0], v[1]) for k, v in _PRICING["exact"].items()
+}
 
 # 缺价模型计数（让价格表缺口可见）
 _unpriced: Counter = Counter()
@@ -104,7 +114,7 @@ _unpriced: Counter = Counter()
 def reload_pricing(path: str | None = None) -> dict:
     global _PRICING, PRICING
     _PRICING = load_pricing(path)
-    PRICING = dict(_PRICING["exact"])
+    PRICING = {k: (v[0], v[1]) for k, v in _PRICING["exact"].items()}
     return _PRICING
 
 
@@ -117,8 +127,8 @@ def _candidates(model: str) -> list[str]:
     return cands
 
 
-def resolve_price(model: str) -> tuple[float, float] | None:
-    """返回 (输入单价, 输出单价)，单位 USD / 1M tokens；缺价返回 None。"""
+def resolve_price_detail(model: str) -> tuple[float, float, float] | None:
+    """返回 (输入单价, 输出单价, 缓存命中单价)，单位 USD / 1M tokens；缺价返回 None。"""
     if not model:
         return None
     table = _PRICING
@@ -135,9 +145,17 @@ def resolve_price(model: str) -> tuple[float, float] | None:
     return None
 
 
-def calculate_cost_micros(model: str, input_t: int, output_t: int) -> int:
-    """返回整数 micro-USD。缺价时打 WARNING、计入零成本计数并返回 0（绝不静默兜底）。"""
-    price = resolve_price(model)
+def resolve_price(model: str) -> tuple[float, float] | None:
+    """向后兼容：返回 (输入单价, 输出单价)，单位 USD / 1M tokens；缺价返回 None。"""
+    detail = resolve_price_detail(model)
+    return None if detail is None else (detail[0], detail[1])
+
+
+def calculate_cost_micros(
+    model: str, input_t: int, output_t: int, cached_t: int = 0
+) -> int:
+    """返回整数 micro-USD（支持 cached_tokens 折扣）。缺价时打 WARNING 并返回 0。"""
+    price = resolve_price_detail(model)
     if price is None:
         key = model or "unknown"
         _unpriced[key] += 1
@@ -145,8 +163,15 @@ def calculate_cost_micros(model: str, input_t: int, output_t: int) -> int:
             "价格表缺少模型 %r，本次请求按零成本记录（该模型累计 %d 次）", key, _unpriced[key]
         )
         return 0
-    in_c, out_c = price
-    total = Decimal(int(input_t)) * Decimal(str(in_c)) + Decimal(int(output_t)) * Decimal(str(out_c))
+    in_c, out_c, cached_c = price
+    total_in = max(0, int(input_t))
+    cached_in = min(total_in, max(0, int(cached_t)))
+    uncached_in = total_in - cached_in
+    total = (
+        Decimal(uncached_in) * Decimal(str(in_c))
+        + Decimal(cached_in) * Decimal(str(cached_c))
+        + Decimal(max(0, int(output_t))) * Decimal(str(out_c))
+    )
     return int(total.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 

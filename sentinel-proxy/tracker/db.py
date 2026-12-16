@@ -34,10 +34,14 @@ async def init_db():
             endpoint TEXT NOT NULL,
             input_tokens INTEGER NOT NULL DEFAULT 0,
             output_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
             cost_usd REAL NOT NULL DEFAULT 0.0,
             cost_micros INTEGER NOT NULL DEFAULT 0,
             usage_source TEXT NOT NULL DEFAULT '',
             latency_ms INTEGER NOT NULL DEFAULT 0,
+            ttft_ms INTEGER NOT NULL DEFAULT 0,
+            feature TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
             status_code INTEGER NOT NULL DEFAULT 0,
             error_msg TEXT DEFAULT '',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -70,6 +74,14 @@ async def _migrate(db):
         )
     if "usage_source" not in calls_cols:
         await db.execute("ALTER TABLE calls ADD COLUMN usage_source TEXT NOT NULL DEFAULT ''")
+    if "cached_tokens" not in calls_cols:
+        await db.execute("ALTER TABLE calls ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0")
+    if "ttft_ms" not in calls_cols:
+        await db.execute("ALTER TABLE calls ADD COLUMN ttft_ms INTEGER NOT NULL DEFAULT 0")
+    if "feature" not in calls_cols:
+        await db.execute("ALTER TABLE calls ADD COLUMN feature TEXT NOT NULL DEFAULT ''")
+    if "session_id" not in calls_cols:
+        await db.execute("ALTER TABLE calls ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
 
     budget_cols = await _table_columns(db, "budgets")
     if "daily_limit_micros" not in budget_cols:
@@ -93,9 +105,10 @@ async def log_call(**kw):
     micros = int(micros)
     await db.execute(
         """INSERT INTO calls
-           (request_id, project, model, endpoint, input_tokens, output_tokens,
-            cost_usd, cost_micros, usage_source, latency_ms, status_code, error_msg)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+           (request_id, project, model, endpoint, input_tokens, output_tokens, cached_tokens,
+            cost_usd, cost_micros, usage_source, latency_ms, ttft_ms, feature, session_id,
+            status_code, error_msg)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             kw.get("request_id", ""),
             kw.get("project", "default"),
@@ -103,10 +116,14 @@ async def log_call(**kw):
             kw.get("endpoint", ""),
             kw.get("input_tokens", 0),
             kw.get("output_tokens", 0),
+            kw.get("cached_tokens", 0),
             micros / MICROS,
             micros,
             kw.get("usage_source", ""),
             kw.get("latency_ms", 0),
+            kw.get("ttft_ms", 0),
+            kw.get("feature", ""),
+            kw.get("session_id", ""),
             kw.get("status_code", 0),
             kw.get("error_msg", ""),
         ),
@@ -160,8 +177,8 @@ async def get_stats(project: str, days: int = 30):
 async def get_recent_calls(limit: int = 50, project: str = None):
     db = await get_db()
     q = """SELECT id, request_id, project, model, endpoint, input_tokens,
-                  output_tokens, cost_usd, cost_micros, usage_source, latency_ms,
-                  status_code, error_msg, created_at
+                  output_tokens, cached_tokens, cost_usd, cost_micros, usage_source,
+                  latency_ms, ttft_ms, feature, session_id, status_code, error_msg, created_at
            FROM calls"""
     params = []
     if project:

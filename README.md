@@ -9,7 +9,7 @@
 支持 OpenAI、DeepSeek、Qwen、Claude 等所有 OpenAI 兼容接口。
 
 [![CI](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml/badge.svg)](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml)
-[![Tests](https://img.shields.io/badge/tests-55%20passed-brightgreen.svg)](#测试与质量)
+[![Tests](https://img.shields.io/badge/tests-59%20passed-brightgreen.svg)](#测试与质量)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-proxy-009688.svg)](https://fastapi.tiangolo.com/)
@@ -45,7 +45,10 @@
 | 哪个功能/团队最烧钱？ | `project` 维度拆分 + `/sentinel/compare` | 项目身份由**凭证**解析，客户端无法伪造 |
 | 快超支了怎么办？ | Webhook 告警（默认只通知）+ 可切 `reject` 硬拦截（HTTP 422） | 日/月双预算闸门，告警自带冷却防风暴 |
 | 流式输出会被破坏吗？ | 不会 | 真·边收边发透传，自动注入 `stream_options.include_usage` 拿真实用量 |
-| 新模型没配价格会乱算吗？ | 不会静默按兜底价计费 | 记零成本 + WARNING + `unpriced_requests` 计数暴露缺口 |
+| 新模型没配价格会乱算吗？ | 不会静默按兜底价计费 | 记零成本 + WARNING + `unpriced_requests` 计数暴露缺口；支持 `scripts/sync_litellm_pricing.py` 一键同步 LiteLLM 定价库 |
+| Prompt Caching 折扣怎么算？ | 自动按 `cached_input` 折扣价核减 | 兼容 OpenAI `prompt_tokens_details.cached_tokens` 与 DeepSeek `prompt_cache_hit_tokens` |
+| Agent 死循环刷穿额度怎么办？ | 滑窗熔断止损（HTTP 429） | 默认 60 秒内同会话重复请求超 5 次自动拦截（`SENTINEL_LOOP_GUARD_LIMIT` 可调） |
+| 怎么排查哪个功能慢、哪轮最烧钱？ | 按 `feature` / `session_id` 归因 + `ttft_ms` | 透传剥离 `x-sentinel-feature` / `x-sentinel-session` 落库，流式记录首字延迟 |
 
 ## 快速开始
 

@@ -9,7 +9,7 @@
 支持 OpenAI、DeepSeek、Qwen、Claude 等所有 OpenAI 兼容接口。
 
 [![CI](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml/badge.svg)](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml)
-[![Tests](https://img.shields.io/badge/tests-59%20passed-brightgreen.svg)](#测试与质量)
+[![Tests](https://img.shields.io/badge/tests-95%20passed-brightgreen.svg)](#测试与质量)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-proxy-009688.svg)](https://fastapi.tiangolo.com/)
@@ -76,7 +76,9 @@ python main.py   # 跑在 :8000
 <summary>或者用 Docker Compose 一键起（代理 + 仪表盘）</summary>
 
 ```bash
-cp .env.example .env    # 填好 UPSTREAM_BASE_URL / UPSTREAM_API_KEY / SENTINEL_ADMIN_TOKEN
+cp .env.example .env    # 填好 UPSTREAM_BASE_URL / UPSTREAM_API_KEY / SENTINEL_ADMIN_TOKEN / SENTINEL_PROJECTS
+# 注意：配了 UPSTREAM_API_KEY 又未配 SENTINEL_PROJECTS 时数据面默认 fail-closed（无凭证 401），
+# 客户端需出示映射凭证（或上游 Key 本身）；仅可信内网才设 SENTINEL_ALLOW_ANONYMOUS=1
 docker compose up -d --build
 # 代理 :8000 · 仪表盘 :8501
 ```
@@ -169,12 +171,13 @@ flowchart TB
 
 | 能力 | 状态 | 说明 |
 |---|:---:|---|
-| 透明代理转发 | 稳定 | 仅白名单路径（`chat` / `completions` / `embeddings` / `models` / `images` / `moderations`），其余 404 |
+| 透明代理转发 | 稳定 | 仅白名单路径段级匹配（`chat/completions` / `completions` / `embeddings` / `models` / `images` / `moderations` 及子路径），`chatXYZ`、`..` 段等拒绝，其余 404 |
+| 数据面鉴权 | 稳定 | 配了上游 Key 又未配项目映射时默认 fail-closed：无有效凭证返回 401，防未鉴权开放代理；`SENTINEL_ALLOW_ANONYMOUS=1` 显式放行（仅可信内网），BYOK 模式保持透传 |
 | Token 与费用统计 | 稳定 | 内置 11 个模型，整数 micro-USD 存储与聚合，避免浮点误差 |
 | 真流式透传 | 稳定 | async generator 边收边发；按 `\n\n` 切 SSE 帧解析 usage，残帧缓存不丢 |
 | 上游 usage 自动开启 | 稳定 | 总是注入 `stream_options.include_usage=true`；客户端没要 usage 时剥离 usage-only 帧 |
 | 用量估算兜底 | 稳定 | 上游不给 usage 时本地估算，记录 `usage_source=estimated` 不伪装真实账单 |
-| 按项目拆分 | 稳定 | `SENTINEL_PROJECTS` / `SENTINEL_PROJECTS_FILE` 凭证映射，未配置归 `default` |
+| 按项目拆分 | 稳定 | `SENTINEL_PROJECTS` / `SENTINEL_PROJECTS_FILE` 凭证映射；未配置时见数据面鉴权（匿名/BYOK 归 `default`） |
 | 日/月预算 | 稳定 | 默认 `notify_only`（只告警）；`SENTINEL_BUDGET_MODE=reject` 超限返回 422 |
 | Webhook 告警 | 稳定 | 同项目同阈值冷却窗口（默认 3600s）防告警风暴 |
 | 管理接口鉴权 | 稳定 | 未配置 `SENTINEL_ADMIN_TOKEN` 时一律 403；比较用 `hmac.compare_digest` |
@@ -197,7 +200,8 @@ flowchart TB
 | `SENTINEL_PRICING_FILE` | `sentinel-proxy/pricing.json` | 自定义价格表路径 |
 | `SENTINEL_WEBHOOK_URL` | 空 | 告警推送地址（留空则不推送） |
 | `SENTINEL_ALERT_COOLDOWN` | `3600` | 同项目同阈值告警冷却窗口（秒） |
-| `DB_PATH`（仪表盘） | `sentinel-proxy/sentinel.db` | Streamlit 仪表盘读取的库路径 |
+| `SENTINEL_ALLOW_ANONYMOUS` | `0`（关） | 数据面匿名放行开关；配了上游 Key 又未配项目映射时默认拒绝无凭证请求（401），仅可信内网才设 `1` |
+| `DB_PATH` | `sentinel-proxy/sentinel.db` | SQLite 库路径（代理与仪表盘共用；Docker 下为 `/data/sentinel.db`） |
 
 > 切到 `reject` 之前请先用 `POST /sentinel/budget` 为每个项目显式设置日/月预算：
 > 没有预算记录时服务按内置默认值（日 $5 / 月 $50）判断，直接切 `reject` 可能把正常流量拦在 $5/天。
@@ -207,7 +211,7 @@ flowchart TB
 | 方法 | 路径 | 鉴权 | 说明 |
 |:---:|---|:---:|---|
 | `*` | `/v1/chat/completions` 等 | 透传 | 白名单路径透明代理 |
-| `GET` | `/sentinel/health` | 公开 | 版本、`budget_mode`、是否配置管理鉴权/项目映射、`unpriced_requests` |
+| `GET` | `/sentinel/health` | 公开 | 版本、`budget_mode`、是否配置管理鉴权/项目映射、`anonymous_mode`、`unpriced_requests` |
 | `GET` | `/sentinel/stats?project=&days=` | Bearer | 汇总统计 + 预算水位 + 缺价计数 |
 | `GET` | `/sentinel/calls?limit=&project=` | Bearer | 最近调用明细 |
 | `GET` | `/sentinel/budget?project=` | Bearer | 预算配置与当日/当月消耗、占比 |
@@ -314,10 +318,10 @@ streamlit run dashboard/app.py   # → http://localhost:8501
 
 | 套件 | 规模 | 运行方式 |
 |---|:---:|---|
-| Mock + 回归测试（CI 门禁） | 55 用例 | `python -m pytest tests/test_mock.py tests/test_fixes.py -v` |
-| 旧版脚本测试 | 6 用例 | `python -m pytest tests/test_sentinel.py` |
+| Mock + 回归 + 网关增强 + P0 安全（CI 门禁） | 95 用例 | `python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_gateway_enhancements.py tests/test_p0_security.py -v` |
+| 集成测试（默认跳过） | 6 用例 | `SENTINEL_INTEGRATION=1 python -m pytest tests/test_sentinel.py -v`（需真实 API Key 与本地代理） |
 
-- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 55 个 mock 测试（不触网）。
+- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 95 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **95 passed / 6 skipped**（集成测试默认跳过）。
 - 回归测试覆盖：流式真透传、SSE 残帧解析、`include_usage` 注入与 usage-only 帧剥离、估算兜底标记、管理鉴权 403/`compare_digest`、凭证→项目解析与 `x-sentinel-*` 头剥离、外置定价表与缺价计数、micro-USD 记账与迁移、422 预算拦截、告警冷却。
 
 ## 已知限制
@@ -341,7 +345,7 @@ ai-cost-sentinel/
 │   ├── tracker/db.py          #   SQLite（WAL）: calls + budgets, micro-USD
 │   └── alerter/budget.py      #   预算判定与 Webhook 告警（冷却）
 ├── dashboard/                 # Streamlit 成本仪表盘
-├── tests/                     # 55 个 CI 用例 + 旧版脚本测试
+├── tests/                     # 95 个 CI 用例 + 6 个集成测试（默认跳过）
 ├── docs/assets/flow.svg       # README 动效数据流图
 ├── docker-compose.yml         # 代理 + 仪表盘一键部署
 ├── .env.example               # 全部环境变量说明

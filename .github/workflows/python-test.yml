@@ -38,5 +38,5 @@ jobs:
       working-directory: sentinel-proxy
       run: python -c "from main import app; print('Import OK')"
 
-    - name: Run mock tests
-      run: python -m pytest tests/test_mock.py tests/test_fixes.py -v --tb=short
+    - name: Run tests (mock + regression + gateway enhancements)
+      run: python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_gateway_enhancements.py tests/test_p0_security.py -v --tb=short

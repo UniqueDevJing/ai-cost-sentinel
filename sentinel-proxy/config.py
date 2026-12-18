@@ -1,15 +1,25 @@
 """配置"""
 
 from __future__ import annotations
+
+import hmac
 import json
 import logging
 import os
 import re
 from collections import Counter
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
 
 UPSTREAM_BASE_URL = os.getenv("UPSTREAM_BASE_URL", "https://api.openai.com/v1")
 UPSTREAM_API_KEY = os.getenv("UPSTREAM_API_KEY", "")
@@ -22,6 +32,9 @@ ALERT_COOLDOWN = float(os.getenv("SENTINEL_ALERT_COOLDOWN", "3600"))
 # Agent 死循环滑窗熔断：默认 60 秒内同一会话完全相同请求超过 5 次触发 429
 LOOP_GUARD_LIMIT = int(os.getenv("SENTINEL_LOOP_GUARD_LIMIT", "5"))
 LOOP_GUARD_WINDOW = float(os.getenv("SENTINEL_LOOP_GUARD_WINDOW", "60"))
+# 数据面匿名放行开关（默认关，fail-closed）：仅在可信内网且明确知晓风险时开启。
+# 未配置项目映射又配了上游 Key 时，默认拒绝无有效凭证的请求，防止开放代理刷额度。
+ALLOW_ANONYMOUS = _env_bool("SENTINEL_ALLOW_ANONYMOUS", False)
 
 # 价格表外置为 JSON：键为模型名或 provider/model，支持前缀与正则匹配
 PRICING_FILE = os.getenv(
@@ -243,18 +256,42 @@ def _extract_credential(headers) -> str:
     return ""
 
 
-def resolve_project(headers) -> str | None:
-    """从凭证解析 project。
+def anonymous_mode() -> bool:
+    """当前是否允许无映射凭证的请求进入数据面（读模块当前属性，支持运行时覆盖）。
 
-    - 未配置任何映射：退回固定的 default 项目（忽略客户端自报的 project 头）。
-    - 已配置映射：凭证必须命中，否则返回 None（由调用方拒绝请求）。
+    - 已配置项目映射：False，凭证必须命中映射。
+    - 未配置映射：显式 SENTINEL_ALLOW_ANONYMOUS=1 时为 True；
+      未配上游 Key 的 BYOK 模式（客户端自带凭证透传）为 True；
+      配了上游 Key 且未显式允许匿名时为 False（fail-closed，防开放代理）。
     """
-    if not PROJECTS_MAP:
+    if PROJECTS_MAP:
+        return False
+    if ALLOW_ANONYMOUS:
+        return True
+    return not UPSTREAM_API_KEY
+
+
+def resolve_project(headers) -> str | None:
+    """从凭证解析 project（读模块当前属性值，不用导入时快照）。
+
+    - 已配置映射：凭证必须命中，否则返回 None（由调用方返回 401）。
+    - 未配置映射且匿名模式（显式允许或 BYOK）：退回 default 项目，
+      忽略客户端自报的 project 头。
+    - 未配置映射、配了上游 Key 且未允许匿名：fail-closed。仅当客户端
+      出示的凭证与上游 Key 一致（证明其本就持有该 Key）时放行 default，
+      无凭证或任意伪造凭证一律返回 None，避免成为未鉴权开放代理。
+    """
+    if PROJECTS_MAP:
+        token = _extract_credential(headers)
+        if not token:
+            return None
+        return PROJECTS_MAP.get(token)
+    if anonymous_mode():
         return DEFAULT_PROJECT
     token = _extract_credential(headers)
-    if not token:
-        return None
-    return PROJECTS_MAP.get(token)
+    if token and UPSTREAM_API_KEY and hmac.compare_digest(token, UPSTREAM_API_KEY):
+        return DEFAULT_PROJECT
+    return None
 
 
 reload_projects()

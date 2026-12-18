@@ -1,10 +1,15 @@
 """SQLite 异步操作"""
 
 from __future__ import annotations
-import aiosqlite
+
+import os
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent.parent / "sentinel.db"
+import aiosqlite
+
+# DB_PATH 环境变量可覆盖（Docker 下指向数据卷 /data/sentinel.db，
+# 不再把整个 /app 代码目录做成持久卷）；默认仍为 sentinel-proxy/sentinel.db
+DB_PATH = Path(os.getenv("DB_PATH") or Path(__file__).parent.parent / "sentinel.db")
 MICROS = 1_000_000  # 1 USD = 1_000_000 micro-USD
 _pool = None
 
@@ -12,6 +17,7 @@ _pool = None
 async def get_db():
     global _pool
     if _pool is None:
+        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
         _pool = await aiosqlite.connect(DB_PATH)
         _pool.row_factory = aiosqlite.Row
         await _pool.execute("PRAGMA journal_mode=WAL")
@@ -95,6 +101,20 @@ async def _migrate(db):
             "UPDATE budgets SET monthly_limit_micros = CAST(ROUND(COALESCE(monthly_limit, 0) * 1000000) AS INTEGER)"
         )
 
+    # 记账幂等：request_id 部分唯一索引。建索引前先清理历史重复
+    # （同一非空 request_id 只保留最小 id 一行），空 request_id 不受约束。
+    await db.execute(
+        """DELETE FROM calls
+           WHERE request_id <> ''
+             AND id NOT IN (
+                 SELECT MIN(id) FROM calls WHERE request_id <> '' GROUP BY request_id
+             )"""
+    )
+    await db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_calls_request_id_unique "
+        "ON calls(request_id) WHERE request_id <> ''"
+    )
+
 
 async def log_call(**kw):
     db = await get_db()
@@ -103,8 +123,9 @@ async def log_call(**kw):
         # 兼容旧调用方式（浮点 USD）
         micros = int(round(float(kw.get("cost_usd", 0.0)) * MICROS))
     micros = int(micros)
+    # INSERT OR IGNORE + request_id 唯一索引：重复记账（重试/重启重放）直接折叠
     await db.execute(
-        """INSERT INTO calls
+        """INSERT OR IGNORE INTO calls
            (request_id, project, model, endpoint, input_tokens, output_tokens, cached_tokens,
             cost_usd, cost_micros, usage_source, latency_ms, ttft_ms, feature, session_id,
             status_code, error_msg)

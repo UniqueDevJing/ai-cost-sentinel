@@ -1,8 +1,20 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - 2026-12-19
 
 ### Fixed
+- 数据面默认鉴权（fail-closed）：新增 `SENTINEL_ALLOW_ANONYMOUS`（默认关）；未配置项目映射
+  又配了 `UPSTREAM_API_KEY` 时，无有效凭证的 `/v1/*` 请求返回 401，不再是未鉴权开放代理；
+  BYOK 模式（未配上游 Key、客户端自带凭证透传）保持放行；`/sentinel/health` 暴露 `anonymous_mode`
+- 白名单改段级精确匹配：`chat/completions` / `completions` / `embeddings` / `models` /
+  `images` / `moderations` 及子路径放行，`chatXYZ`、`..` / `.` 段、反斜杠、编码分隔符拒绝
+- Docker 数据卷改挂 `/data`（不再遮蔽 `/app` 代码目录，镜像升级可生效；旧卷根目录的
+  `sentinel.db` 即新路径 `/data/sentinel.db`，数据不丢）；`DB_PATH` 环境变量可覆盖库路径；
+  两镜像改非 root 用户并加 HEALTHCHECK
+- 记账幂等：`request_id` 改全长 uuid，`calls` 表加部分唯一索引（迁移时清理历史重复、
+  保留最小 id），重复记账自动折叠
+- CI 纳入网关增强与 P0 安全测试；集成测试默认跳过（`SENTINEL_INTEGRATION=1` 才跑），
+  去掉硬编码百炼 workspace 端点；README 测试数字与实测一致（95 passed / 6 skipped）
 - 流式改为真正的边收边发（async generator + `StreamingResponse`），不再整段缓冲
 - 流式用量解析按 `\n\n` 切 SSE 帧，残帧缓存到下一块，不再因 chunk 边界静默丢 usage
 - 总是向上游注入 `stream_options.include_usage=true`（覆盖客户端显式 false）；

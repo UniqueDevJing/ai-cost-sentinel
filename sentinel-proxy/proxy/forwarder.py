@@ -12,7 +12,7 @@ import uuid
 
 import config
 import httpx
-from config import calculate_cost_micros
+from config import calculate_cost_breakdown, calculate_cost_micros
 from tracker.db import commit_reservation, log_call, release_reservation
 
 logger = logging.getLogger(__name__)
@@ -97,6 +97,50 @@ async def close_client() -> None:
 
 
 # ============================================================
+# 归因（P2）：header 维度，受限 property，不存 prompt 原文
+# ============================================================
+# x-sentinel-user / x-sentinel-tags（逗号分隔，<=8 个、每个 <=64 字符）/
+# x-sentinel-trace-id（<=128）/ x-sentinel-properties（JSON 对象，<=8 键，
+# 键 [A-Za-z0-9_-]{1,32}，值仅标量且字符串 <=64）。超限/非法一律丢弃
+# 该维度并打 WARNING，绝不因归因头拒绝业务请求，也绝不转发给上游
+# （x-sentinel-* 已在 _prepare_request_headers 剥离）。
+_PROPERTY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def parse_attribution(lower_headers: dict) -> dict:
+    user_id = (lower_headers.get("x-sentinel-user") or "").strip()[:128]
+    trace_id = (lower_headers.get("x-sentinel-trace-id") or "").strip()[:128]
+    tags = []
+    for raw in (lower_headers.get("x-sentinel-tags") or "").split(","):
+        tag = raw.strip()[:64]
+        if tag and tag not in tags:
+            tags.append(tag)
+        if len(tags) >= 8:
+            break
+    properties: dict = {}
+    raw_props = lower_headers.get("x-sentinel-properties") or ""
+    if raw_props:
+        try:
+            parsed = json.loads(raw_props)
+        except ValueError:
+            parsed = None
+            logger.warning("x-sentinel-properties 不是合法 JSON，已丢弃归因 property")
+        if isinstance(parsed, dict):
+            for key, val in list(parsed.items())[:8]:
+                if not _PROPERTY_KEY_RE.match(str(key)):
+                    continue
+                if isinstance(val, bool) or val is None or isinstance(val, (int, float)):
+                    properties[str(key)] = val
+                elif isinstance(val, str):
+                    properties[str(key)] = val[:64]
+                # dict/list 等嵌套值丢弃：property 只收标量，防滥用为数据通道
+        elif parsed is not None:
+            logger.warning("x-sentinel-properties 不是 JSON 对象，已丢弃")
+    return {"user_id": user_id, "tags": tags, "trace_id": trace_id,
+            "properties": properties}
+
+
+# ============================================================
 # 入口
 # ============================================================
 
@@ -121,6 +165,7 @@ async def forward_request(
     lower_headers = {k.lower(): str(v).strip() for k, v in dict(headers).items()}
     feature = lower_headers.get("x-sentinel-feature", "")[:64]
     session_id = lower_headers.get("x-sentinel-session", "")[:64]
+    attribution = parse_attribution(lower_headers)
     model = _get_model(body)
     is_stream = _is_stream(body)
 
@@ -146,6 +191,7 @@ async def forward_request(
                 model_hint=model, want_usage=want_usage,
                 prompt_text=_extract_prompt_text(body), start=start,
                 feature=feature, session_id=session_id, reservation_id=reservation_id,
+                attribution=attribution,
             ),
             "model": model,
             "request_id": request_id,
@@ -163,10 +209,11 @@ async def forward_request(
     final_model = result.get("model") or model or "unknown"
     cached_t = result.get("cached_tokens", 0)
     creation_t = result.get("cache_creation_tokens", 0)
-    cost_micros = calculate_cost_micros(
+    breakdown = calculate_cost_breakdown(
         final_model, result.get("input_tokens", 0), result.get("output_tokens", 0),
         cached_t, creation_t,
     )
+    cost_micros = breakdown["total_micros"]
     await log_call(
         model=final_model,
         endpoint=path,
@@ -180,6 +227,9 @@ async def forward_request(
         ttft_ms=latency if result["status_code"] == 200 else 0,
         feature=feature,
         session_id=session_id,
+        cost_breakdown=breakdown,
+        pricing_version=breakdown["pricing_version"],
+        **attribution,
         status_code=result["status_code"],
         project=project,
         request_id=request_id,
@@ -302,6 +352,7 @@ async def _stream_and_track(
     feature: str = "",
     session_id: str = "",
     reservation_id: str = "",
+    attribution: dict | None = None,
 ):
     """边收边发的 async generator；流结束后记录用量与成本。"""
     state = _StreamState()
@@ -339,6 +390,7 @@ async def _stream_and_track(
             model_hint=model_hint, prompt_text=prompt_text, start=start,
             status_code=status_code, error=error,
             feature=feature, session_id=session_id, reservation_id=reservation_id,
+            attribution=attribution,
         )
 
 
@@ -356,6 +408,7 @@ async def _finalize_stream(
     feature: str = "",
     session_id: str = "",
     reservation_id: str = "",
+    attribution: dict | None = None,
 ) -> None:
     input_t, output_t = state.input_tokens, state.output_tokens
     usage_source = "upstream"
@@ -370,9 +423,10 @@ async def _finalize_stream(
             usage_source = ""
     model = state.model or model_hint or "unknown"
     latency = int((time.time() - start) * 1000)
-    cost_micros = calculate_cost_micros(
+    breakdown = calculate_cost_breakdown(
         model, input_t, output_t, state.cached_tokens, state.cache_creation_tokens
     )
+    cost_micros = breakdown["total_micros"]
     try:
         await log_call(
             model=model,
@@ -387,6 +441,9 @@ async def _finalize_stream(
             ttft_ms=state.ttft_ms,
             feature=feature,
             session_id=session_id,
+            cost_breakdown=breakdown,
+            pricing_version=breakdown["pricing_version"],
+            **(attribution or {}),
             status_code=status_code,
             project=project,
             request_id=request_id,

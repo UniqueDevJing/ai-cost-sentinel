@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -57,7 +58,29 @@ async def init_db():
             session_id TEXT NOT NULL DEFAULT '',
             status_code INTEGER NOT NULL DEFAULT 0,
             error_msg TEXT DEFAULT '',
+            usage_json TEXT NOT NULL DEFAULT '{}',
+            cost_json TEXT NOT NULL DEFAULT '{}',
+            pricing_version TEXT NOT NULL DEFAULT '',
+            user_id TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            trace_id TEXT NOT NULL DEFAULT '',
+            properties_json TEXT NOT NULL DEFAULT '{}',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS daily_rollups (
+            day TEXT NOT NULL,
+            project TEXT NOT NULL,
+            model TEXT NOT NULL,
+            call_count INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_micros INTEGER NOT NULL DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (day, project, model)
         )
     """)
     await db.execute("""
@@ -89,6 +112,14 @@ async def init_db():
     await db.execute("CREATE INDEX IF NOT EXISTS idx_calls_project ON calls(project)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_calls_created ON calls(created_at)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_calls_model ON calls(model)")
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_calls_project_created ON calls(project, created_at)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_calls_project_model_created "
+        "ON calls(project, model, created_at)"
+    )
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_calls_trace ON calls(trace_id)")
     await db.commit()
 
 
@@ -114,6 +145,15 @@ async def _migrate(db):
         await db.execute("ALTER TABLE calls ADD COLUMN feature TEXT NOT NULL DEFAULT ''")
     if "session_id" not in calls_cols:
         await db.execute("ALTER TABLE calls ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+    for col, default in (
+        ("usage_json", "'{}'"), ("cost_json", "'{}'"), ("pricing_version", "''"),
+        ("user_id", "''"), ("tags_json", "'[]'"), ("trace_id", "''"),
+        ("properties_json", "'{}'"),
+    ):
+        if col not in calls_cols:
+            await db.execute(
+                f"ALTER TABLE calls ADD COLUMN {col} TEXT NOT NULL DEFAULT {default}"
+            )
 
     budget_cols = await _table_columns(db, "budgets")
     if "daily_limit_micros" not in budget_cols:
@@ -149,14 +189,24 @@ async def log_call(**kw):
         # 兼容旧调用方式（浮点 USD）
         micros = int(round(float(kw.get("cost_usd", 0.0)) * MICROS))
     micros = int(micros)
+    # 双写过渡：旧列保留（旧查询不破），同时写 usage/cost 分桶 JSON 与
+    # pricing_version 固化；调用方未给分桶时按 token 列合成 usage 分桶。
+    usage = kw.get("usage") or {
+        "input_tokens": int(kw.get("input_tokens", 0) or 0),
+        "output_tokens": int(kw.get("output_tokens", 0) or 0),
+        "cached_tokens": int(kw.get("cached_tokens", 0) or 0),
+        "cache_creation_tokens": int(kw.get("cache_creation_tokens", 0) or 0),
+    }
+    cost = kw.get("cost_breakdown") or {"total_micros": micros}
     # INSERT OR IGNORE + request_id 唯一索引：重复记账（重试/重启重放）直接折叠
     await db.execute(
         """INSERT OR IGNORE INTO calls
            (request_id, project, model, endpoint, input_tokens, output_tokens, cached_tokens,
             cache_creation_tokens,
             cost_usd, cost_micros, usage_source, latency_ms, ttft_ms, feature, session_id,
-            status_code, error_msg)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            status_code, error_msg, usage_json, cost_json, pricing_version,
+            user_id, tags_json, trace_id, properties_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             kw.get("request_id", ""),
             kw.get("project", "default"),
@@ -175,6 +225,13 @@ async def log_call(**kw):
             kw.get("session_id", ""),
             kw.get("status_code", 0),
             kw.get("error_msg", ""),
+            json.dumps(usage, ensure_ascii=False),
+            json.dumps(cost, ensure_ascii=False),
+            str(kw.get("pricing_version") or cost.get("pricing_version") or ""),
+            str(kw.get("user_id", "") or "")[:128],
+            json.dumps(list(kw.get("tags") or [])[:8], ensure_ascii=False),
+            str(kw.get("trace_id", "") or "")[:128],
+            json.dumps(dict(kw.get("properties") or {}), ensure_ascii=False),
         ),
     )
     await db.commit()
@@ -236,7 +293,9 @@ async def get_recent_calls(limit: int = 50, project: str = None):
     db = await get_db()
     q = """SELECT id, request_id, project, model, endpoint, input_tokens,
                   output_tokens, cached_tokens, cache_creation_tokens, cost_usd, cost_micros, usage_source,
-                  latency_ms, ttft_ms, feature, session_id, status_code, error_msg, created_at
+                  latency_ms, ttft_ms, feature, session_id, status_code, error_msg, created_at,
+                  usage_json, cost_json, pricing_version, user_id, tags_json, trace_id,
+                  properties_json
            FROM calls"""
     params = []
     if project:
@@ -245,7 +304,19 @@ async def get_recent_calls(limit: int = 50, project: str = None):
     q += " ORDER BY id DESC LIMIT ?"
     params.append(limit)
     cur = await db.execute(q, params)
-    return [dict(r) for r in await cur.fetchall()]
+    rows = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        for src, dst, fallback in (
+            ("usage_json", "usage", {}), ("cost_json", "cost_breakdown", {}),
+            ("tags_json", "tags", []), ("properties_json", "properties", {}),
+        ):
+            try:
+                d[dst] = json.loads(d.pop(src) or "")
+            except (ValueError, TypeError):
+                d[dst] = fallback
+        rows.append(d)
+    return rows
 
 
 async def setup_budget(project: str, daily: float, monthly: float):
@@ -507,3 +578,171 @@ async def get_active_reserved_micros(project: str) -> int:
         return int((await cur.fetchone())["t"])
     finally:
         await conn.close()
+
+
+# ============================================================
+# P2：daily_rollups + 保留期 + 归因聚合 + 预计耗尽
+# ============================================================
+
+def _local_day(created_at: str) -> str:
+    try:
+        ts = datetime.strptime(str(created_at), "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        return ts.astimezone(config.get_timezone()).strftime("%Y-%m-%d")
+    except ValueError:
+        return str(created_at)[:10]
+
+
+async def build_daily_rollups() -> int:
+    """按本地日×project×model 重算 rollup（幂等可重跑）。
+
+    只替换 calls 中仍存在的组合；已被保留期清理的日期不在 calls 中，
+    其 rollup 原样保留，不会被重算清掉。
+    """
+    db = await get_db()
+    cur = await db.execute(
+        "SELECT project, model, created_at, input_tokens, output_tokens, "
+        "cached_tokens, cache_creation_tokens, cost_micros FROM calls"
+    )
+    agg: dict[tuple, dict] = {}
+    for r in await cur.fetchall():
+        key = (_local_day(r["created_at"]), r["project"], r["model"])
+        b = agg.setdefault(key, {"call_count": 0, "input_tokens": 0, "output_tokens": 0,
+                                     "cached_tokens": 0, "cache_creation_tokens": 0,
+                                     "cost_micros": 0})
+        b["call_count"] += 1
+        for col in ("input_tokens", "output_tokens", "cached_tokens",
+                    "cache_creation_tokens", "cost_micros"):
+            b[col] += int(r[col] or 0)
+    for (day, project, model), b in agg.items():
+        await db.execute(
+            """INSERT INTO daily_rollups
+               (day, project, model, call_count, input_tokens, output_tokens,
+                cached_tokens, cache_creation_tokens, cost_micros, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+               ON CONFLICT(day, project, model) DO UPDATE SET
+                 call_count=excluded.call_count, input_tokens=excluded.input_tokens,
+                 output_tokens=excluded.output_tokens, cached_tokens=excluded.cached_tokens,
+                 cache_creation_tokens=excluded.cache_creation_tokens,
+                 cost_micros=excluded.cost_micros, updated_at=CURRENT_TIMESTAMP""",
+            (day, project, model, b["call_count"], b["input_tokens"], b["output_tokens"],
+             b["cached_tokens"], b["cache_creation_tokens"], b["cost_micros"]),
+        )
+    await db.commit()
+    return len(agg)
+
+
+async def get_rollups(project: str, days: int = 30) -> list[dict]:
+    db = await get_db()
+    tz = config.get_timezone()
+    start_day = (datetime.now(UTC).astimezone(tz) - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    cur = await db.execute(
+        "SELECT day, model, call_count, input_tokens, output_tokens, cached_tokens, "
+        "cache_creation_tokens, cost_micros FROM daily_rollups "
+        "WHERE project=? AND day>=? ORDER BY day, cost_micros DESC",
+        (project, start_day),
+    )
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        d["cost"] = int(d["cost_micros"] or 0) / MICROS
+        out.append(d)
+    return out
+
+
+async def apply_retention(retention_days: int | None = None) -> int:
+    """删除超期原始 calls（先建 rollup 保聚合）。0/负 = 不删，返回删除行数。"""
+    days = config.RETENTION_DAYS if retention_days is None else int(retention_days)
+    if days <= 0:
+        return 0
+    await build_daily_rollups()
+    tz = config.get_timezone()
+    cutoff_local = (datetime.now(UTC).astimezone(tz) - timedelta(days=days)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    cutoff_utc = cutoff_local.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    db = await get_db()
+    cur = await db.execute("DELETE FROM calls WHERE created_at<?", (cutoff_utc,))
+    await db.commit()
+    return cur.rowcount or 0
+
+
+_ATTRIBUTION_DIMS = {"user": "user_id", "feature": "feature",
+                     "session": "session_id", "trace": "trace_id"}
+
+
+async def get_attribution_stats(project: str, days: int = 30,
+                                dimension: str = "user") -> list[dict]:
+    """按归因维度聚合 calls/cost；dimension=tag 时按 tags_json 展开。"""
+    db = await get_db()
+    since = f"datetime('now','-{int(days)} days')"
+    if dimension == "tag":
+        cur = await db.execute(
+            f"""SELECT je.value AS key, COUNT(*) AS call_count,
+                       COALESCE(SUM(c.cost_micros),0) AS cost_micros
+                FROM calls c, json_each(c.tags_json) je
+                WHERE c.project=? AND c.created_at>={since}
+                GROUP BY je.value ORDER BY cost_micros DESC LIMIT 100""",
+            (project,),
+        )
+    else:
+        col = _ATTRIBUTION_DIMS.get(dimension)
+        if col is None:
+            raise ValueError(f"未知归因维度: {dimension!r}（user/feature/session/trace/tag）")
+        cur = await db.execute(
+            f"""SELECT {col} AS key, COUNT(*) AS call_count,
+                       COALESCE(SUM(cost_micros),0) AS cost_micros,
+                       COALESCE(SUM(input_tokens),0) AS input_tokens,
+                       COALESCE(SUM(output_tokens),0) AS output_tokens
+                FROM calls WHERE project=? AND created_at>={since} AND {col}<>''
+                GROUP BY {col} ORDER BY cost_micros DESC LIMIT 100""",
+            (project,),
+        )
+    out = []
+    for r in await cur.fetchall():
+        d = dict(r)
+        d["cost_micros"] = int(d["cost_micros"] or 0)
+        d["cost"] = d["cost_micros"] / MICROS
+        out.append(d)
+    return out
+
+
+async def forecast_exhaustion(project: str, lookback_days: int = 7) -> dict:
+    """按近 lookback 天日均成本推算月预算耗尽日期。
+
+    数据不足（有消费天数 <3 或日均<=0 或月预算不限）明确返回
+    status=unknown，不编造日期。
+    """
+    budget = await get_budget(project)
+    limit = int(budget["monthly_limit_micros"])
+    spent = await get_monthly_cost_micros(project)
+    base = {"spent_micros": spent, "limit_micros": limit,
+            "lookback_days": lookback_days}
+    if limit <= 0:
+        return {**base, "status": "unknown", "reason": "monthly budget unlimited"}
+    if spent >= limit:
+        return {**base, "status": "exhausted", "days_left": 0}
+    db = await get_db()
+    cur = await db.execute(
+        "SELECT created_at, cost_micros FROM calls WHERE project=? "
+        "AND created_at>=datetime('now',?)",
+        (project, f"-{int(lookback_days)} days"),
+    )
+    by_day: dict[str, int] = {}
+    for r in await cur.fetchall():
+        day = _local_day(r["created_at"])
+        by_day[day] = by_day.get(day, 0) + int(r["cost_micros"] or 0)
+    active = [v for v in by_day.values() if v > 0]
+    if len(active) < 3:
+        return {**base, "status": "unknown",
+                "reason": f"insufficient data: {len(active)} active day(s) in lookback",
+                "active_days": len(active)}
+    daily_avg = sum(active) / len(active)
+    if daily_avg <= 0:
+        return {**base, "status": "unknown", "reason": "zero daily average"}
+    days_left = (limit - spent) / daily_avg
+    tz = config.get_timezone()
+    eta = datetime.now(UTC).astimezone(tz) + timedelta(days=days_left)
+    return {**base, "status": "ok", "active_days": len(active),
+            "daily_avg_micros": round(daily_avg),
+            "days_left": round(days_left, 1),
+            "eta_date": eta.strftime("%Y-%m-%d")}

@@ -595,10 +595,15 @@ def _parse_sse_frame(raw: bytes):
 
 
 def _prepare_stream_body(body: bytes) -> tuple[bytes, bool]:
-    """总是向上游注入 stream_options.include_usage=true（覆盖客户端显式 false）。
+    """向上游注入 stream_options.include_usage=true（覆盖客户端显式 false）。
 
-    返回 (发往上游的 body, 客户端是否请求了 usage)。
+    返回 (发往上游的 body, 是否原样保留所有上游帧)。
+    `SENTINEL_INJECT_STREAM_USAGE=0` 时不改动请求且不剥离 usage-only 帧，
+    用于不支持 stream_options 的老版本 OpenAI 兼容网关（代价是上游多半
+    不返回 usage，用量将按本地估算并标记 usage_source=estimated）。
     """
+    if not config.INJECT_STREAM_USAGE:
+        return body, True
     try:
         data = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):

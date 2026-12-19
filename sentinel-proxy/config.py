@@ -57,6 +57,8 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 UPSTREAM_BASE_URL = os.getenv("UPSTREAM_BASE_URL", "https://api.openai.com/v1")
 UPSTREAM_API_KEY = os.getenv("UPSTREAM_API_KEY", "")
 UPSTREAM_TIMEOUT = _env_float("UPSTREAM_TIMEOUT", 120.0, 1.0, 3600.0)
+# 是否向流式请求注入 stream_options.include_usage=true；老网关不认该字段时设 0 关闭注入
+INJECT_STREAM_USAGE = _env_bool("SENTINEL_INJECT_STREAM_USAGE", True)
 ADMIN_TOKEN = os.getenv("SENTINEL_ADMIN_TOKEN", "")
 WEBHOOK_URL = os.getenv("SENTINEL_WEBHOOK_URL", "")
 _BUDGET_MODE_RAW = os.getenv("SENTINEL_BUDGET_MODE", "notify_only").strip().lower()

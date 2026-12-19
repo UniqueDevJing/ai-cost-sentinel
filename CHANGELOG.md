@@ -21,6 +21,9 @@
 - 新增 `SENTINEL_INJECT_STREAM_USAGE`（默认开）：置 0 时流式请求不注入
   `stream_options.include_usage` 且原样透传上游帧，兼容拒绝该字段的老版本
   OpenAI 兼容网关；`/sentinel/health` 暴露 `inject_stream_usage`
+- Dashboard 视觉验收修复：模型成本表改为全宽展示，避免 `cost_usd` 列在
+  半宽列中被裁切；最近调用记录优先展示状态/费用/用量来源并压缩列宽，
+  关键指标无需横向滚动即可见
 
 ## [0.6.0] - 2026-12-19
 

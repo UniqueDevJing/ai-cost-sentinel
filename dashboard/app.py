@@ -134,14 +134,11 @@ try:
         df_model = pd.DataFrame(overview["by_model"])[
             ["model", "calls", "input_tokens", "output_tokens", "cached_tokens", "cost_usd"]
         ]
-        c1, c2 = st.columns(2)
-        with c1:
-            st.dataframe(df_model, use_container_width=True, hide_index=True)
-        with c2:
-            if df_model["cost_usd"].sum() > 0:
-                st.bar_chart(df_model.set_index("model")["cost_usd"], use_container_width=True)
-            else:
-                st.info("费用均为 $0（可能未计价或为免费模型）。")
+        st.dataframe(df_model, use_container_width=True, hide_index=True)
+        if df_model["cost_usd"].sum() > 0:
+            st.bar_chart(df_model.set_index("model")["cost_usd"], use_container_width=True)
+        else:
+            st.info("费用均为 $0（可能未计价或为免费模型）。")
     else:
         st.info("暂无模型统计数据。")
 
@@ -149,12 +146,33 @@ try:
     if recent:
         df_calls = pd.DataFrame(recent)[
             [
-                "created_at", "request_id", "model", "endpoint", "status_code", "error_msg",
-                "input_tokens", "output_tokens", "cached_tokens", "cost_usd", "usage_source",
-                "latency_ms", "ttft_ms", "feature", "session_id",
+                "created_at", "request_id", "model", "status_code", "cost_usd",
+                "usage_source", "error_msg", "input_tokens", "output_tokens", "cached_tokens",
+                "endpoint", "latency_ms", "ttft_ms", "feature", "session_id",
             ]
         ]
-        st.dataframe(df_calls, use_container_width=True, hide_index=True)
+        st.dataframe(
+            df_calls,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "created_at": st.column_config.TextColumn("时间", width=145),
+                "request_id": st.column_config.TextColumn("请求 ID", width=68),
+                "model": st.column_config.TextColumn("模型", width=130),
+                "status_code": st.column_config.NumberColumn("状态", width=56),
+                "cost_usd": st.column_config.NumberColumn("费用", format="$%.4f", width=86),
+                "usage_source": st.column_config.TextColumn("来源", width=74),
+                "error_msg": st.column_config.TextColumn("错误", width=140),
+                "input_tokens": st.column_config.NumberColumn("输入 Tok", width=78),
+                "output_tokens": st.column_config.NumberColumn("输出 Tok", width=78),
+                "cached_tokens": st.column_config.NumberColumn("缓存 Tok", width=78),
+                "endpoint": st.column_config.TextColumn("端点", width=122),
+                "latency_ms": st.column_config.NumberColumn("延迟 ms", width=68),
+                "ttft_ms": st.column_config.NumberColumn("首字 ms", width=68),
+                "feature": st.column_config.TextColumn("功能", width=70),
+                "session_id": st.column_config.TextColumn("会话", width=88),
+            },
+        )
     else:
         st.info("暂无调用记录。")
 

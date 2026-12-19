@@ -9,7 +9,7 @@
 支持 OpenAI、DeepSeek、Qwen、Claude 等所有 OpenAI 兼容接口。
 
 [![CI](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml/badge.svg)](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml)
-[![Tests](https://img.shields.io/badge/tests-111%20passed-brightgreen.svg)](#测试与质量)
+[![Tests](https://img.shields.io/badge/tests-136%20passed-brightgreen.svg)](#测试与质量)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-proxy-009688.svg)](https://fastapi.tiangolo.com/)
@@ -208,6 +208,8 @@ flowchart TB
 | `SENTINEL_RATE_LIMITS` | 空 | 按项目覆盖限流的 JSON：`{"team-a": {"rpm": 60, "tpm": 100000, "concurrency": 4}}` |
 | `SENTINEL_RESERVATION_TTL` | `1800` | reject 模式预算预留的过期秒数（防进程崩溃占额泄漏） |
 | `SENTINEL_RESERVE_DEFAULT_OUTPUT_TOKENS` | `1024` | 请求未带 `max_tokens` 时预留估算的输出 token |
+| `SENTINEL_RESERVE_MAX_OUTPUT_TOKENS` | `32768` | 预留输出 token 的封顶值（防客户端填天文数字 `max_tokens`） |
+| `SENTINEL_LOOP_GUARD_LIMIT` / `SENTINEL_LOOP_GUARD_WINDOW` | `5` / `60` | 同会话重复请求熔断：窗口秒数内超过次数返回 429；`LIMIT=0` 关闭 |
 | `SENTINEL_ALERT_THRESHOLDS` | `50,80,100` | 多阈值告警百分比（逗号分隔）；每 scope 只报已跨过的最高阈值，冷却期内同阈值不重复 |
 | `SENTINEL_RETENTION_DAYS` | `0`（不删） | 原始 `calls` 保留天数；>0 时启动/手动重建先生成 `daily_rollups` 再删超期行，聚合不丢 |
 | `DB_PATH` | `sentinel-proxy/sentinel.db` | SQLite 库路径（代理与仪表盘共用；Docker 下为 `/data/sentinel.db`） |
@@ -353,13 +355,22 @@ streamlit run dashboard/app.py   # → http://localhost:8501
 
 ## 测试与质量
 
-| 套件 | 规模 | 运行方式 |
+| 套件 | 规模 | 覆盖重点 |
 |---|:---:|---|
-| Mock + 回归 + 网关增强 + P0 安全 + P1 预算/限流（CI 门禁） | 111 用例 | `python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_gateway_enhancements.py tests/test_p0_security.py tests/test_p1_budget_ratelimit.py -v` |
+| `tests/test_mock.py` | 27 | Mock 代理、健康检查、管理接口 |
+| `tests/test_fixes.py` | 28 | 真流式、SSE 残帧、usage 注入/剥离、管理鉴权、响应保真、502 不泄露 |
+| `tests/test_gateway_enhancements.py` | 4 | 网关增强（ budgeting/headers 等） |
+| `tests/test_p0_security.py` | 36 | 路径白名单、数据面 fail-closed、头剥离、定价表缺价可见等 |
+| `tests/test_p1_budget_ratelimit.py` | 16 | 预算预留并发、项目级限流、pricing override/tier、时区切日、参数校验 |
+| `tests/test_p1_forwarder_resilience.py` | 4 | CRLF SSE 帧解析与切断、流式 usage 剥离、上游失败 502 落账与预留释放 |
+| `tests/test_p2_rollups_attribution.py` | 11 | daily_rollups、保留期清理、归因分桶、预计耗尽、多阈值告警 |
+| `tests/test_pricing_config.py` | 4 | 价格表路径空串回退、启动 fail-fast、health pricing_rules |
+| `tests/test_dashboard_data.py` | 6 | 只读连接、缺库/缺表、密码比较、时区切日、总览聚合与 CSV |
+| CI 门禁合计 | **136 用例** | `.github/workflows/python-test.yml` 在 Python 3.10 / 3.11 / 3.12 上全量运行 |
 | 集成测试（默认跳过） | 6 用例 | `SENTINEL_INTEGRATION=1 python -m pytest tests/test_sentinel.py -v`（需真实 API Key 与本地代理） |
 
-- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 122 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **122 passed / 6 skipped**（集成测试默认跳过）。
-- 回归测试覆盖：流式真透传、SSE 残帧解析、`include_usage` 注入与 usage-only 帧剥离、估算兜底标记、管理鉴权 403/`compare_digest`、凭证→项目解析与 `x-sentinel-*` 头剥离、外置定价表与缺价计数、micro-USD 记账与迁移、422 预算拦截、告警冷却。
+- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 136 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **136 passed / 6 skipped**（集成测试默认跳过）。
+- 回归测试覆盖：流式真透传（LF/CRLF 帧）、SSE 残帧解析、`include_usage` 注入与 usage-only 帧剥离、上游连接失败 502 落账与预留释放、估算兜底标记、管理鉴权 403/`compare_digest`、凭证→项目解析与 `x-sentinel-*` 头剥离、外置定价表回退/启动校验/缺价计数、micro-USD 记账与迁移、422 预算拦截、告警冷却、仪表盘只读数据层。
 
 ## 已知限制
 
@@ -382,7 +393,7 @@ ai-cost-sentinel/
 │   ├── tracker/db.py          #   SQLite（WAL）: calls + budgets, micro-USD
 │   └── alerter/budget.py      #   预算判定与 Webhook 告警（冷却）
 ├── dashboard/                 # Streamlit 成本仪表盘
-├── tests/                     # 111 个 CI 用例 + 6 个集成测试（默认跳过）
+├── tests/                     # 136 个 CI 用例 + 6 个集成测试（默认跳过）
 ├── docs/assets/flow.svg       # README 动效数据流图
 ├── docker-compose.yml         # 代理 + 仪表盘一键部署
 ├── .env.example               # 全部环境变量说明

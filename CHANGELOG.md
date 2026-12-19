@@ -13,6 +13,11 @@
   request_id/error_msg/TTFT/feature 等字段；支持 `DASHBOARD_PASSWORD`
 - Compose 端口默认只绑定 `127.0.0.1`（`SENTINEL_BIND_HOST` /
   `DASHBOARD_BIND_HOST` 可覆盖），避免代理与无鉴权仪表盘默认暴露到所有网卡
+- 流式 SSE 帧切分同时支持 `\n\n` 与 `\r\n\r\n`（保留原始字节），CRLF 上游
+  不再因无法切帧而退化为估算用量；上游连接失败（非流式与流式握手）写入
+  502 `calls` 记录并附带归因、释放预算预留，客户端仍只收到通用 502
+- README 测试矩阵、徽章与 `.env.example` 补齐（136 passed / 6 skipped，
+  补充 loop guard 与预留封顶环境变量说明）
 
 ## [0.6.0] - 2026-12-19
 

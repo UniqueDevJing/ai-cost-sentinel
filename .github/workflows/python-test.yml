@@ -39,4 +39,4 @@ jobs:
       run: python -c "from main import app; print('Import OK')"
 
     - name: Run tests (mock + regression + gateway enhancements)
-      run: python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_gateway_enhancements.py tests/test_p0_security.py tests/test_p1_budget_ratelimit.py tests/test_p2_rollups_attribution.py -v --tb=short
+      run: python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_gateway_enhancements.py tests/test_p0_security.py tests/test_p1_budget_ratelimit.py tests/test_p2_rollups_attribution.py tests/test_pricing_config.py -v --tb=short

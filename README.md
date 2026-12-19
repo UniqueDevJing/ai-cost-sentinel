@@ -199,7 +199,7 @@ flowchart TB
 | `SENTINEL_BUDGET_MODE` | `notify_only` | `notify_only` 仅告警；`reject` 超预算拒绝（422） |
 | `SENTINEL_PROJECTS` | 空 | JSON 字符串：`{"sk-team-a-xxx": "team-a"}` |
 | `SENTINEL_PROJECTS_FILE` | 空 | 同上内容的 JSON 文件路径 |
-| `SENTINEL_PRICING_FILE` | `sentinel-proxy/pricing.json` | 自定义价格表路径 |
+| `SENTINEL_PRICING_FILE` | `sentinel-proxy/pricing.json` | 自定义价格表路径；留空/未设置时回退默认价格表，加载后规则数为 0 时服务拒绝启动（防止静默零成本记账） |
 | `SENTINEL_WEBHOOK_URL` | 空 | 告警推送地址（留空则不推送） |
 | `SENTINEL_ALERT_COOLDOWN` | `3600` | 同项目同阈值告警冷却窗口（秒） |
 | `SENTINEL_ALLOW_ANONYMOUS` | `0`（关） | 数据面匿名放行开关；配了上游 Key 又未配项目映射时默认拒绝无凭证请求（401），仅可信内网才设 `1` |
@@ -222,7 +222,7 @@ flowchart TB
 | 方法 | 路径 | 鉴权 | 说明 |
 |:---:|---|:---:|---|
 | `*` | `/v1/chat/completions` 等 | 透传 | 白名单路径透明代理 |
-| `GET` | `/sentinel/health` | 公开 | 版本、`budget_mode`、是否配置管理鉴权/项目映射、`anonymous_mode`、`unpriced_requests` |
+| `GET` | `/sentinel/health` | 公开 | 版本、`budget_mode`、是否配置管理鉴权/项目映射、`anonymous_mode`、`unpriced_requests`、`pricing_rules`（当前价格规则数，0 时状态为 `degraded`） |
 | `GET` | `/sentinel/stats?project=&days=` | Bearer | 汇总统计 + 预算水位 + 缺价计数 |
 | `GET` | `/sentinel/calls?limit=&project=` | Bearer | 最近调用明细 |
 | `GET` | `/sentinel/budget?project=` | Bearer | 预算配置与当日/当月消耗、占比 |

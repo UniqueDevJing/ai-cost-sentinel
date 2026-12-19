@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Security & Deployment (P0)
+- `SENTINEL_PRICING_FILE` 为空字符串时回退默认 `pricing.json`；启动时校验价格表非空，避免默认部署静默零计费
+- Docker 数据卷改为 `/data`（`SENTINEL_DB_PATH=/data/sentinel.db`），代码与数据库分离，修复 `up --build` 后旧卷遮蔽新代码
+- Docker Compose 代理与看板默认仅绑定 `127.0.0.1`，可通过 `SENTINEL_BIND_HOST` / `DASHBOARD_BIND_HOST` 显式放开；看板支持可选 `DASHBOARD_PASSWORD`
+- 代理路径白名单改为按路径首段精确匹配，拒绝 `..` / 反斜杠 / 空白，修复 `/v1/modelsXYZ` 前缀绕过
+- 管理接口参数校验：预算必须为有限正数，`limit` 1..1000，`days` 1..3650，`project` 限制字符集
+- 上游连接失败 502、404、401、422 拒绝请求均写入 `calls`，不再丢失故障与拦截审计
+- 看板补充数据库缺失/未初始化/读取错误提示，统一按 `cost_micros` 汇总，展示 `usage_source`、零成本提示与错误信息
+- 新增 `tests/test_hardening.py` 并接入 CI
+
 ### Fixed
 - 流式改为真正的边收边发（async generator + `StreamingResponse`），不再整段缓冲
 - 流式用量解析按 `\n\n` 切 SSE 帧，残帧缓存到下一块，不再因 chunk 边界静默丢 usage

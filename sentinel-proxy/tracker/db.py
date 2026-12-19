@@ -1,10 +1,11 @@
 """SQLite 异步操作"""
 
 from __future__ import annotations
+import os
 import aiosqlite
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent.parent / "sentinel.db"
+DB_PATH = Path(os.getenv("SENTINEL_DB_PATH") or (Path(__file__).parent.parent / "sentinel.db"))
 MICROS = 1_000_000  # 1 USD = 1_000_000 micro-USD
 _pool = None
 

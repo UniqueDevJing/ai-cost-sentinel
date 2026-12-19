@@ -21,9 +21,8 @@ BUDGET_MODE = os.getenv("SENTINEL_BUDGET_MODE", "notify_only")  # "reject" | "no
 ALERT_COOLDOWN = float(os.getenv("SENTINEL_ALERT_COOLDOWN", "3600"))
 
 # 价格表外置为 JSON：键为模型名或 provider/model，支持前缀与正则匹配
-PRICING_FILE = os.getenv(
-    "SENTINEL_PRICING_FILE", str(Path(__file__).with_name("pricing.json"))
-)
+_DEFAULT_PRICING_FILE = str(Path(__file__).with_name("pricing.json"))
+PRICING_FILE = (os.getenv("SENTINEL_PRICING_FILE") or "").strip() or _DEFAULT_PRICING_FILE
 
 # 凭证 → project 的服务端映射（项目身份只从凭证解析，不信任客户端自报头）
 PROJECTS_FILE = os.getenv("SENTINEL_PROJECTS_FILE", "")
@@ -56,7 +55,7 @@ def load_pricing(path: str | None = None) -> dict:
 
     支持三种匹配方式，按顺序生效：精确键 → 前缀（长的优先）→ 正则（按文件顺序）。
     """
-    path = path or PRICING_FILE
+    path = (path or "").strip() or PRICING_FILE or _DEFAULT_PRICING_FILE
     exact: dict[str, tuple[float, float]] = {}
     prefixes: list[tuple[str, tuple[float, float]]] = []
     patterns: list[tuple[re.Pattern, tuple[float, float]]] = []
@@ -106,6 +105,12 @@ def reload_pricing(path: str | None = None) -> dict:
     _PRICING = load_pricing(path)
     PRICING = dict(_PRICING["exact"])
     return _PRICING
+
+
+def pricing_entry_count(table: dict | None = None) -> int:
+    """当前生效的价格规则条数（精确键 + 前缀 + 正则）。"""
+    t = table if table is not None else _PRICING
+    return len(t.get("exact", {})) + len(t.get("prefixes", [])) + len(t.get("patterns", []))
 
 
 def _candidates(model: str) -> list[str]:

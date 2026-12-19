@@ -4,29 +4,32 @@ services:
   sentinel-proxy:
     build: ./sentinel-proxy
     ports:
-      - "${SENTINEL_PORT:-8000}:8000"
+      - "${SENTINEL_BIND_HOST:-127.0.0.1}:${SENTINEL_PORT:-8000}:8000"
     environment:
       - UPSTREAM_BASE_URL=${UPSTREAM_BASE_URL:-https://api.openai.com/v1}
       - UPSTREAM_API_KEY=${UPSTREAM_API_KEY:-}
+      - UPSTREAM_TIMEOUT=${UPSTREAM_TIMEOUT:-120}
       - SENTINEL_ADMIN_TOKEN=${SENTINEL_ADMIN_TOKEN:-}
       - SENTINEL_PROJECTS=${SENTINEL_PROJECTS:-}
       - SENTINEL_PROJECTS_FILE=${SENTINEL_PROJECTS_FILE:-}
-      - SENTINEL_PRICING_FILE=${SENTINEL_PRICING_FILE:-}
+      - SENTINEL_PRICING_FILE=${SENTINEL_PRICING_FILE:-/app/pricing.json}
+      - SENTINEL_DB_PATH=/data/sentinel.db
       - SENTINEL_BUDGET_MODE=${SENTINEL_BUDGET_MODE:-notify_only}
       - SENTINEL_WEBHOOK_URL=${SENTINEL_WEBHOOK_URL:-}
       - SENTINEL_ALERT_COOLDOWN=${SENTINEL_ALERT_COOLDOWN:-3600}
     volumes:
-      - sentinel-data:/app
+      - sentinel-data:/data
     restart: unless-stopped
 
   dashboard:
     build: ./dashboard
     ports:
-      - "${DASHBOARD_PORT:-8501}:8501"
+      - "${DASHBOARD_BIND_HOST:-127.0.0.1}:${DASHBOARD_PORT:-8501}:8501"
     volumes:
       - sentinel-data:/data
     environment:
       - DB_PATH=/data/sentinel.db
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-}
     depends_on:
       - sentinel-proxy
     restart: unless-stopped

@@ -9,7 +9,7 @@
 支持 OpenAI、DeepSeek、Qwen、Claude 等所有 OpenAI 兼容接口。
 
 [![CI](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml/badge.svg)](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml)
-[![Tests](https://img.shields.io/badge/tests-55%20passed-brightgreen.svg)](#测试与质量)
+[![Tests](https://img.shields.io/badge/tests-79%20passed-brightgreen.svg)](#测试与质量)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-proxy-009688.svg)](https://fastapi.tiangolo.com/)
@@ -191,7 +191,11 @@ flowchart TB
 | `SENTINEL_BUDGET_MODE` | `notify_only` | `notify_only` 仅告警；`reject` 超预算拒绝（422） |
 | `SENTINEL_PROJECTS` | 空 | JSON 字符串：`{"sk-team-a-xxx": "team-a"}` |
 | `SENTINEL_PROJECTS_FILE` | 空 | 同上内容的 JSON 文件路径 |
-| `SENTINEL_PRICING_FILE` | `sentinel-proxy/pricing.json` | 自定义价格表路径 |
+| `SENTINEL_PRICING_FILE` | `sentinel-proxy/pricing.json` | 自定义价格表路径（留空自动回退默认；启动时价格表为空会拒绝启动） |
+| `SENTINEL_DB_PATH` | `sentinel-proxy/sentinel.db` | 代理 SQLite 数据库路径（Docker Compose 中为 `/data/sentinel.db`） |
+| `SENTINEL_BIND_HOST` | `127.0.0.1` | Docker Compose 代理宿主机绑定地址；需要对外时显式设为 `0.0.0.0` 并配置凭证映射 |
+| `DASHBOARD_BIND_HOST` | `127.0.0.1` | Docker Compose 看板宿主机绑定地址 |
+| `DASHBOARD_PASSWORD` | 空 | 可选看板访问密码；对外暴露时建议设置 |
 | `SENTINEL_WEBHOOK_URL` | 空 | 告警推送地址（留空则不推送） |
 | `SENTINEL_ALERT_COOLDOWN` | `3600` | 同项目同阈值告警冷却窗口（秒） |
 | `DB_PATH`（仪表盘） | `sentinel-proxy/sentinel.db` | Streamlit 仪表盘读取的库路径 |
@@ -311,11 +315,11 @@ streamlit run dashboard/app.py   # → http://localhost:8501
 
 | 套件 | 规模 | 运行方式 |
 |---|:---:|---|
-| Mock + 回归测试（CI 门禁） | 55 用例 | `python -m pytest tests/test_mock.py tests/test_fixes.py -v` |
+| Mock + 回归测试（CI 门禁） | 79 用例 | `python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_hardening.py -v` |
 | 旧版脚本测试 | 6 用例 | `python -m pytest tests/test_sentinel.py` |
 
-- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 55 个 mock 测试（不触网）。
-- 回归测试覆盖：流式真透传、SSE 残帧解析、`include_usage` 注入与 usage-only 帧剥离、估算兜底标记、管理鉴权 403/`compare_digest`、凭证→项目解析与 `x-sentinel-*` 头剥离、外置定价表与缺价计数、micro-USD 记账与迁移、422 预算拦截、告警冷却。
+- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 79 个 mock 测试（不触网）。
+- 回归测试覆盖：流式真透传、SSE 残帧解析、`include_usage` 注入与 usage-only 帧剥离、估算兜底标记、管理鉴权 403/`compare_digest`、凭证→项目解析与 `x-sentinel-*` 头剥离、外置定价表与缺价计数、micro-USD 记账与迁移、422 预算拦截、告警冷却、空价格表回退与启动校验、路径白名单精确匹配、管理参数校验、失败与拒绝请求记账。
 
 ## 已知限制
 
@@ -338,7 +342,7 @@ ai-cost-sentinel/
 │   ├── tracker/db.py          #   SQLite（WAL）: calls + budgets, micro-USD
 │   └── alerter/budget.py      #   预算判定与 Webhook 告警（冷却）
 ├── dashboard/                 # Streamlit 成本仪表盘
-├── tests/                     # 55 个 CI 用例 + 旧版脚本测试
+├── tests/                     # 79 个 CI 用例 + 旧版脚本测试
 ├── docs/assets/flow.svg       # README 动效数据流图
 ├── docker-compose.yml         # 代理 + 仪表盘一键部署
 ├── .env.example               # 全部环境变量说明

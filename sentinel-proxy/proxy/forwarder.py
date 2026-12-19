@@ -18,6 +18,18 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_PREFIXES = ("chat", "completions", "embeddings", "models", "images", "moderations")
 
+
+def is_allowed_path(path: str) -> bool:
+    """白名单按路径首段精确匹配，拒绝点段与反斜杠，避免 /modelsXYZ 之类前缀绕过。"""
+    if not path or "\\" in path:
+        return False
+    if any(ch.isspace() for ch in path):
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    return parts[0] in ALLOWED_PREFIXES
+
 # 请求头：逐跳头 + 由代理自己重建的头 + 所有 x-sentinel-*（绝不转发给上游）
 _STRIP_REQUEST_HEADERS = {
     "host", "authorization", "content-length", "connection", "keep-alive",
@@ -91,6 +103,10 @@ async def forward_request(
             resp = await client.send(req, stream=True)
         except Exception as e:
             logger.error("转发失败: %s", e)
+            await _log_failed_call(
+                request_id=request_id, path=path, project=project,
+                model=model, start=start, error=str(e),
+            )
             return _error_result(str(e), model, request_id)
 
         return {
@@ -111,6 +127,10 @@ async def forward_request(
         resp = await client.request(method, url, headers=fwd_headers, content=body)
     except Exception as e:
         logger.error("转发失败: %s", e)
+        await _log_failed_call(
+            request_id=request_id, path=path, project=project,
+            model=model, start=start, error=str(e),
+        )
         return _error_result(str(e), model, request_id)
 
     result = _parse_normal_response(resp)
@@ -137,6 +157,29 @@ async def forward_request(
     result["request_id"] = request_id
     result["latency_ms"] = latency
     return result
+
+
+async def _log_failed_call(
+    *, request_id: str, path: str, project: str, model: str,
+    start: float, error: str,
+) -> None:
+    """上游连接/超时等 502 失败也必须留痕，否则故障与异常成本不可见。"""
+    try:
+        await log_call(
+            model=model or "unknown",
+            endpoint=path,
+            input_tokens=0,
+            output_tokens=0,
+            cost_micros=0,
+            usage_source="",
+            latency_ms=int((time.time() - start) * 1000),
+            status_code=502,
+            project=project,
+            request_id=request_id,
+            error_msg=(error or "上游请求失败")[:500],
+        )
+    except Exception:
+        logger.exception("记录失败请求出错")
 
 
 def _error_result(error: str, model: str, request_id: str) -> dict:

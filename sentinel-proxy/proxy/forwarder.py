@@ -13,7 +13,7 @@ import uuid
 import config
 import httpx
 from config import calculate_cost_micros
-from tracker.db import log_call
+from tracker.db import commit_reservation, log_call, release_reservation
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,7 @@ async def forward_request(
     body: bytes,
     query_params: str = "",
     project: str = "default",
+    reservation_id: str = "",
 ) -> dict:
     # 全长 uuid：8 位前缀碰撞面过大，且 request_id 是记账幂等键
     request_id = str(uuid.uuid4())
@@ -132,6 +133,7 @@ async def forward_request(
             resp = await client.send(req, stream=True)
         except Exception as e:
             logger.error("转发失败: %s", e)
+            await release_reservation(reservation_id)
             return _error_result(str(e), model, request_id)
 
         return {
@@ -143,7 +145,7 @@ async def forward_request(
                 resp, request_id=request_id, path=path, project=project,
                 model_hint=model, want_usage=want_usage,
                 prompt_text=_extract_prompt_text(body), start=start,
-                feature=feature, session_id=session_id,
+                feature=feature, session_id=session_id, reservation_id=reservation_id,
             ),
             "model": model,
             "request_id": request_id,
@@ -153,14 +155,17 @@ async def forward_request(
         resp = await client.request(method, url, headers=fwd_headers, content=body)
     except Exception as e:
         logger.error("转发失败: %s", e)
+        await release_reservation(reservation_id)
         return _error_result(str(e), model, request_id)
 
     result = _parse_normal_response(resp)
     latency = int((time.time() - start) * 1000)
     final_model = result.get("model") or model or "unknown"
     cached_t = result.get("cached_tokens", 0)
+    creation_t = result.get("cache_creation_tokens", 0)
     cost_micros = calculate_cost_micros(
-        final_model, result.get("input_tokens", 0), result.get("output_tokens", 0), cached_t
+        final_model, result.get("input_tokens", 0), result.get("output_tokens", 0),
+        cached_t, creation_t,
     )
     await log_call(
         model=final_model,
@@ -168,6 +173,7 @@ async def forward_request(
         input_tokens=result.get("input_tokens", 0),
         output_tokens=result.get("output_tokens", 0),
         cached_tokens=cached_t,
+        cache_creation_tokens=creation_t,
         cost_micros=cost_micros,
         usage_source=result.get("usage_source", ""),
         latency_ms=latency,
@@ -179,6 +185,11 @@ async def forward_request(
         request_id=request_id,
         error_msg=result.get("error", ""),
     )
+    if reservation_id:
+        if result["status_code"] < 400:
+            await commit_reservation(reservation_id, cost_micros)
+        else:
+            await release_reservation(reservation_id)
     result["cost_micros"] = cost_micros
     result["cost_usd"] = cost_micros / config.MICROS
     result["request_id"] = request_id
@@ -218,9 +229,19 @@ def _extract_cached_tokens(usage: dict) -> int:
     return 0
 
 
+def _extract_cache_creation_tokens(usage: dict) -> int:
+    """兼容 Anthropic cache_creation_input_tokens 与 OpenAI details 写法。"""
+    if usage.get("cache_creation_input_tokens") is not None:
+        return int(usage.get("cache_creation_input_tokens") or 0)
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and details.get("cache_creation_tokens") is not None:
+        return int(details.get("cache_creation_tokens") or 0)
+    return 0
+
+
 def _parse_normal_response(resp: httpx.Response) -> dict:
     resp_body = resp.content
-    input_t = output_t = cached_t = 0
+    input_t = output_t = cached_t = creation_t = 0
     model = ""
     usage_source = ""
     if resp.status_code == 200 and resp_body:
@@ -233,6 +254,7 @@ def _parse_normal_response(resp: httpx.Response) -> dict:
                     input_t = usage.get("prompt_tokens", 0) or 0
                     output_t = usage.get("completion_tokens", 0) or 0
                     cached_t = _extract_cached_tokens(usage)
+                    creation_t = _extract_cache_creation_tokens(usage)
                     usage_source = "upstream"
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
@@ -245,6 +267,7 @@ def _parse_normal_response(resp: httpx.Response) -> dict:
         "input_tokens": input_t,
         "output_tokens": output_t,
         "cached_tokens": cached_t,
+        "cache_creation_tokens": creation_t,
         "usage_source": usage_source,
         "error": "" if resp.status_code < 400 else f"HTTP {resp.status_code}",
     }
@@ -260,6 +283,7 @@ class _StreamState:
         self.input_tokens = 0
         self.output_tokens = 0
         self.cached_tokens = 0
+        self.cache_creation_tokens = 0
         self.ttft_ms = 0
         self.usage_seen = False
         self.completion_parts: list[str] = []
@@ -277,6 +301,7 @@ async def _stream_and_track(
     start: float,
     feature: str = "",
     session_id: str = "",
+    reservation_id: str = "",
 ):
     """边收边发的 async generator；流结束后记录用量与成本。"""
     state = _StreamState()
@@ -313,7 +338,7 @@ async def _stream_and_track(
             state, request_id=request_id, path=path, project=project,
             model_hint=model_hint, prompt_text=prompt_text, start=start,
             status_code=status_code, error=error,
-            feature=feature, session_id=session_id,
+            feature=feature, session_id=session_id, reservation_id=reservation_id,
         )
 
 
@@ -330,6 +355,7 @@ async def _finalize_stream(
     error: str,
     feature: str = "",
     session_id: str = "",
+    reservation_id: str = "",
 ) -> None:
     input_t, output_t = state.input_tokens, state.output_tokens
     usage_source = "upstream"
@@ -344,7 +370,9 @@ async def _finalize_stream(
             usage_source = ""
     model = state.model or model_hint or "unknown"
     latency = int((time.time() - start) * 1000)
-    cost_micros = calculate_cost_micros(model, input_t, output_t, state.cached_tokens)
+    cost_micros = calculate_cost_micros(
+        model, input_t, output_t, state.cached_tokens, state.cache_creation_tokens
+    )
     try:
         await log_call(
             model=model,
@@ -352,6 +380,7 @@ async def _finalize_stream(
             input_tokens=input_t,
             output_tokens=output_t,
             cached_tokens=state.cached_tokens,
+            cache_creation_tokens=state.cache_creation_tokens,
             cost_micros=cost_micros,
             usage_source=usage_source,
             latency_ms=latency,
@@ -363,7 +392,13 @@ async def _finalize_stream(
             request_id=request_id,
             error_msg=error or ("" if status_code < 400 else f"HTTP {status_code}"),
         )
+        if reservation_id:
+            if status_code < 400 and not error:
+                await commit_reservation(reservation_id, cost_micros)
+            else:
+                await release_reservation(reservation_id)
     except Exception:
+        # 落账失败时保留预留至 TTL 过期，避免预算被静默低估
         logger.exception("记录流式调用失败")
 
 
@@ -383,6 +418,9 @@ def _handle_frame(raw: bytes, state: _StreamState, want_usage: bool) -> bytes | 
         cached = _extract_cached_tokens(usage)
         if cached:
             state.cached_tokens = cached
+        creation = _extract_cache_creation_tokens(usage)
+        if creation:
+            state.cache_creation_tokens = creation
         state.usage_seen = True
 
     model = data.get("model")
@@ -551,3 +589,34 @@ def _is_stream(body: bytes) -> bool:
         return json.loads(body).get("stream", False) is True
     except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
         return False
+
+
+def estimate_request_tokens(body: bytes) -> tuple[int, int]:
+    """请求前估算 (输入 token, 输出 token 上限)，供预算预留与 TPM 限流共用。
+
+    输出取 max_tokens/max_completion_tokens，缺省用配置默认值，并以
+    RESERVE_MAX_OUTPUT_TOKENS 封顶，避免客户端写天文数字把自己预留爆。
+    """
+    est_input = estimate_tokens(_extract_prompt_text(body))
+    est_output = config.RESERVE_DEFAULT_OUTPUT_TOKENS
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        data = None
+    if isinstance(data, dict):
+        for key in ("max_completion_tokens", "max_tokens"):
+            val = data.get(key)
+            if isinstance(val, (int, float)) and val > 0:
+                est_output = int(val)
+                break
+    est_output = min(est_output, config.RESERVE_MAX_OUTPUT_TOKENS)
+    return est_input, est_output
+
+
+def estimate_reservation_micros(body: bytes) -> int:
+    """按估算 token × 模型单价计算预留金额；缺价模型预留 0（只查已超限）。"""
+    model = _get_model(body)
+    if not model:
+        return 0
+    est_input, est_output = estimate_request_tokens(body)
+    return calculate_cost_micros(model, est_input, est_output)

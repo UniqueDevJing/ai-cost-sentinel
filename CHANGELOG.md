@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.5.0] - 2026-12-19
+
+### Added
+- 预算预留 reserve→commit/release（仅 `reject` 模式）：请求前按估算金额在
+  SQLite 事务内占额（已落账 + 活跃预留串行判断），成功落账后 commit、
+  失败 release、TTL 过期自动回收；并发请求不再同时通过检查再一起超支。
+  `notify_only` 默认行为不变。422 响应附 spent/reserved/limit
+- project 级限流 RPM/TPM/并发（`SENTINEL_RATE_LIMIT_*`，默认关），
+  `SENTINEL_RATE_LIMITS` 按项目覆盖；超限 429 + `Retry-After` +
+  `x-ratelimit-remaining-*`。单进程内存滑窗，多进程不共享计数
+- 定价补全：`cache_creation` 缓存写入价与分档 `tiers`（按总输入量选档）；
+  内置表补 `cached_input`/`cache_creation`（缓存折扣默认生效）；
+  `overrides` 人工定价段优先且同步不覆盖；同步脚本支持 `--dry-run`
+  diff 预览并在 `_meta` 记录同步时间/条目数
+- 时区可配：`SENTINEL_TIMEZONE`（默认 `Asia/Shanghai`）决定日/月切日
+  （此前按 UTC 切日，与本地日期错位）；存储仍为 UTC
+- 参数与预算合法性校验：环境变量越界回退默认值并打 ERROR；管理接口
+  `days`/`limit` 范围、项目名、预算非负/有限/日≤月校验（422）
+- `calls` 表新增 `cache_creation_tokens` 列（自动迁移）；
+  `/sentinel/health` 暴露 timezone 与限流配置，`/sentinel/budget`
+  暴露活跃预留金额
+
 ## [0.4.0] - 2026-12-19
 
 ### Fixed

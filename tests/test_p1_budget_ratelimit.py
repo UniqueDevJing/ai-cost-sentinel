@@ -338,4 +338,4 @@ async def test_admin_param_validation(temp_db, monkeypatch):
         assert r.status_code == 422
         r = await client.get("/sentinel/health")
         assert r.json()["timezone"] == config.TIMEZONE
-        assert r.json()["version"] == "0.5.0"
+        assert r.json()["version"] == "0.6.0"

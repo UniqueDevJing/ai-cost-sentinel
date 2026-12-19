@@ -8,7 +8,12 @@ import time
 
 import config
 import httpx
-from tracker.db import get_budget, get_daily_cost_micros, get_monthly_cost_micros
+from tracker.db import (
+    forecast_exhaustion,
+    get_budget,
+    get_daily_cost_micros,
+    get_monthly_cost_micros,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,23 +54,34 @@ async def check_and_alert(project: str = "default"):
     monthly_micros = await get_monthly_cost_micros(project)
     daily_limit = budget["daily_limit_micros"]
     monthly_limit = budget["monthly_limit_micros"]
-    daily = daily_micros / config.MICROS
-    monthly = monthly_micros / config.MICROS
     warnings: list[tuple[str, str]] = []
 
-    if daily_limit > 0:
-        pct = daily_micros / daily_limit * 100
+    # 多阈值（SENTINEL_ALERT_THRESHOLDS，默认 50,80,100）：每 scope 只报
+    # 已跨过的最高阈值，避免同一次检查连发多条；去重键含阈值，冷却期内
+    # 同阈值不重复，跨到更高阈值立即再报。
+    for scope, spent, limit, label in (
+        ("daily", daily_micros, daily_limit, "日"),
+        ("monthly", monthly_micros, monthly_limit, "月"),
+    ):
+        if limit <= 0:
+            continue
+        pct = spent / limit * 100
+        crossed = [t for t in config.ALERT_THRESHOLDS if pct >= t]
+        if not crossed:
+            continue
+        threshold = max(crossed)
+        amount = spent / config.MICROS
+        cap = limit / config.MICROS
         if pct >= 100:
-            warnings.append(("daily_100", f"[{project}] 日预算超支: ${daily:.2f}/${daily_limit / config.MICROS:.2f}"))
-        elif pct >= 80:
-            warnings.append(("daily_80", f"[{project}] 日预算使用 {pct:.0f}%"))
-
-    if monthly_limit > 0:
-        pct = monthly_micros / monthly_limit * 100
-        if pct >= 100:
-            warnings.append(("monthly_100", f"[{project}] 月预算超支: ${monthly:.2f}/${monthly_limit / config.MICROS:.2f}"))
-        elif pct >= 80:
-            warnings.append(("monthly_80", f"[{project}] 月预算使用 {pct:.0f}%"))
+            msg = f"[{project}] {label}预算超支: ${amount:.2f}/${cap:.2f}（{pct:.0f}%）"
+        else:
+            msg = f"[{project}] {label}预算使用 {pct:.0f}%（阈值 {threshold}%）"
+        if scope == "monthly":
+            forecast = await forecast_exhaustion(project)
+            if forecast.get("status") == "ok":
+                msg += (f"；按近 {forecast['lookback_days']} 天日均预计 "
+                        f"{forecast['eta_date']} 耗尽（约 {forecast['days_left']} 天）")
+        warnings.append((f"{scope}_{threshold}", msg))
 
     messages = [msg for _, msg in warnings]
 

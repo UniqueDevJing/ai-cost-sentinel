@@ -208,6 +208,8 @@ flowchart TB
 | `SENTINEL_RATE_LIMITS` | 空 | 按项目覆盖限流的 JSON：`{"team-a": {"rpm": 60, "tpm": 100000, "concurrency": 4}}` |
 | `SENTINEL_RESERVATION_TTL` | `1800` | reject 模式预算预留的过期秒数（防进程崩溃占额泄漏） |
 | `SENTINEL_RESERVE_DEFAULT_OUTPUT_TOKENS` | `1024` | 请求未带 `max_tokens` 时预留估算的输出 token |
+| `SENTINEL_ALERT_THRESHOLDS` | `50,80,100` | 多阈值告警百分比（逗号分隔）；每 scope 只报已跨过的最高阈值，冷却期内同阈值不重复 |
+| `SENTINEL_RETENTION_DAYS` | `0`（不删） | 原始 `calls` 保留天数；>0 时启动/手动重建先生成 `daily_rollups` 再删超期行，聚合不丢 |
 | `DB_PATH` | `sentinel-proxy/sentinel.db` | SQLite 库路径（代理与仪表盘共用；Docker 下为 `/data/sentinel.db`） |
 
 > `reject` 模式按「估算输入 + `max_tokens`（封顶 32768）」预留占额，实际成本落账后提交预留；
@@ -227,6 +229,9 @@ flowchart TB
 | `POST` | `/sentinel/budget?project=&daily=&monthly=` | Bearer | 设置预算 |
 | `GET` | `/sentinel/export/csv?project=&days=` | Bearer | 导出 CSV |
 | `GET` | `/sentinel/compare?project=&days=` | Bearer | 按模型横向对比 |
+| `GET` | `/sentinel/rollups?project=&days=` | Bearer | 日×模型聚合（daily_rollups） |
+| `POST` | `/sentinel/rollups/rebuild` | Bearer | 重算 rollups 并应用保留期清理 |
+| `GET` | `/sentinel/attribution?project=&days=&dimension=` | Bearer | 按 user/feature/session/trace/tag 聚合成本 |
 
 ```bash
 export T="Authorization: Bearer $SENTINEL_ADMIN_TOKEN"
@@ -240,6 +245,23 @@ curl -X POST -H "$T" "http://localhost:8000/sentinel/budget?project=myapp&daily=
 # 导出 CSV
 curl -H "$T" "http://localhost:8000/sentinel/export/csv?project=myapp&days=30" > costs.csv
 ```
+
+## 归因与分桶记账（P2）
+
+每笔调用双写：旧列（`input_tokens`/`cost_micros` 等，旧查询不破）+ 分桶
+`usage`/`cost_breakdown`（uncached/cached/cache_creation/output 分项
+micro-USD，分项和=总额）+ `pricing_version`（记账时固化的价格表版本，
+`_meta.version/synced_at` 或文件内容哈希），事后可追溯每笔成本口径。
+
+客户端可带归因头（不转发上游、不存 prompt 原文，超限/非法丢弃该维度
+不拒绝请求）：`x-sentinel-user`、`x-sentinel-tags`（逗号分隔 ≤8 个）、
+`x-sentinel-trace-id`、`x-sentinel-properties`（JSON 对象 ≤8 键、仅标量值）。
+`GET /sentinel/attribution?dimension=user|feature|session|trace|tag` 聚合。
+
+`daily_rollups` 按本地日×project×model 聚合，`POST /sentinel/rollups/rebuild`
+幂等重算；`SENTINEL_RETENTION_DAYS>0` 时先建 rollup 再删超期原始行。
+月预算告警附预计耗尽日期（近 7 天日均推算；有消费天数 <3 时明确
+`status=unknown`，不编造）。`/sentinel/budget` 同步暴露 `forecast`。
 
 ## 定价表与费用可视化
 
@@ -330,7 +352,7 @@ streamlit run dashboard/app.py   # → http://localhost:8501
 | Mock + 回归 + 网关增强 + P0 安全 + P1 预算/限流（CI 门禁） | 111 用例 | `python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_gateway_enhancements.py tests/test_p0_security.py tests/test_p1_budget_ratelimit.py -v` |
 | 集成测试（默认跳过） | 6 用例 | `SENTINEL_INTEGRATION=1 python -m pytest tests/test_sentinel.py -v`（需真实 API Key 与本地代理） |
 
-- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 111 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **111 passed / 6 skipped**（集成测试默认跳过）。
+- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 122 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **122 passed / 6 skipped**（集成测试默认跳过）。
 - 回归测试覆盖：流式真透传、SSE 残帧解析、`include_usage` 注入与 usage-only 帧剥离、估算兜底标记、管理鉴权 403/`compare_digest`、凭证→项目解析与 `x-sentinel-*` 头剥离、外置定价表与缺价计数、micro-USD 记账与迁移、422 预算拦截、告警冷却。
 
 ## 已知限制

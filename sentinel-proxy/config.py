@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import logging
@@ -80,6 +81,31 @@ RATE_LIMIT_TPM = _env_int("SENTINEL_RATE_LIMIT_TPM", 0, 0, 10_000_000_000)
 RATE_LIMIT_CONCURRENCY = _env_int("SENTINEL_RATE_LIMIT_CONCURRENCY", 0, 0, 100000)
 # 按项目覆盖：JSON {"项目名": {"rpm": 60, "tpm": 100000, "concurrency": 4}}
 RATE_LIMITS_JSON = os.getenv("SENTINEL_RATE_LIMITS", "")
+# 原始 calls 保留期（天）：0 = 永不删除（默认）；>0 时启动与手动重建时
+# 先生成 daily_rollups 再删除超期原始行，聚合数据不丢
+RETENTION_DAYS = _env_int("SENTINEL_RETENTION_DAYS", 0, 0, 3650)
+
+
+def _parse_alert_thresholds(raw: str) -> tuple[int, ...]:
+    """解析多阈值告警百分比，如 "50,80,100"；非法回退默认并打 ERROR。"""
+    vals = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            v = int(part)
+        except ValueError:
+            logger.error("SENTINEL_ALERT_THRESHOLDS=%r 非法，回退 50,80,100", raw)
+            return (50, 80, 100)
+        if not 1 <= v <= 1000:
+            logger.error("SENTINEL_ALERT_THRESHOLDS=%r 超出 [1,1000]，回退 50,80,100", raw)
+            return (50, 80, 100)
+        vals.append(v)
+    return tuple(sorted(set(vals))) or (50, 80, 100)
+
+
+ALERT_THRESHOLDS = _parse_alert_thresholds(os.getenv("SENTINEL_ALERT_THRESHOLDS", "50,80,100"))
 # 数据面匿名放行开关（默认关，fail-closed）：仅在可信内网且明确知晓风险时开启。
 # 未配置项目映射又配了上游 Key 时，默认拒绝无有效凭证的请求，防止开放代理刷额度。
 ALLOW_ANONYMOUS = _env_bool("SENTINEL_ALLOW_ANONYMOUS", False)
@@ -170,9 +196,10 @@ def load_pricing(path: str | None = None) -> dict:
     exact: dict[str, dict] = {}
     prefixes: list[tuple[str, dict]] = []
     patterns: list[tuple[re.Pattern, dict]] = []
-    empty = {"exact": exact, "prefixes": prefixes, "patterns": patterns}
+    empty = {"exact": exact, "prefixes": prefixes, "patterns": patterns, "version": "none"}
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw_text = Path(path).read_text(encoding="utf-8")
+        data = json.loads(raw_text)
     except FileNotFoundError:
         logger.error("价格表文件不存在: %s（所有请求将按零成本记录）", path)
         return empty
@@ -201,10 +228,20 @@ def load_pricing(path: str | None = None) -> dict:
         except (ValueError, TypeError, re.error) as exc:
             logger.error("价格表正则条目 %r 无效，已忽略: %s", item, exc)
 
-    return {"exact": exact, "prefixes": prefixes, "patterns": patterns}
+    # pricing_version：优先 _meta.version/synced_at，否则文件内容哈希。
+    # 记账时固化到 calls，事后可追溯每笔成本用的哪版价格表。
+    meta = data.get("_meta") or {}
+    version = str(meta.get("version") or meta.get("synced_at") or "").strip()
+    if not version:
+        version = "sha256:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:12]
+    return {"exact": exact, "prefixes": prefixes, "patterns": patterns, "version": version}
 
 
 _PRICING = load_pricing()
+
+
+def pricing_version() -> str:
+    return str(_PRICING.get("version") or "none")
 
 # 向后兼容：只包含精确键，值为 (input, output) 元组。注意不再有 "default" 兜底价。
 PRICING: dict[str, tuple[float, float]] = {
@@ -285,26 +322,52 @@ def calculate_cost_micros(
     cached 按 cached_input 价、cache_creation 按 cache_creation 价、
     其余按 input 价；tiers 按总输入量选档后整单计价。
     """
+    return calculate_cost_breakdown(model, input_t, output_t, cached_t, cache_creation_t)[
+        "total_micros"
+    ]
+
+
+def calculate_cost_breakdown(
+    model: str,
+    input_t: int,
+    output_t: int,
+    cached_t: int = 0,
+    cache_creation_t: int = 0,
+) -> dict:
+    """分桶成本（micro-USD）：uncached_input/cached_input/cache_creation/output。
+
+    分项各自四舍五入，total 为分项之和，保证分桶与总额可对账；
+    与旧 calculate_cost_micros 的整单舍入最多差 2 micros。
+    缺价时 priced=False、分项为 0 并计数告警（不静默兜底价）。
+    """
     entry = resolve_price_entry(model)
+    buckets = {"uncached_input": 0, "cached_input": 0, "cache_creation": 0, "output": 0}
     if entry is None:
         key = model or "unknown"
         _unpriced[key] += 1
         logger.warning(
             "价格表缺少模型 %r，本次请求按零成本记录（该模型累计 %d 次）", key, _unpriced[key]
         )
-        return 0
+        return {**buckets, "total_micros": 0, "priced": False,
+                "pricing_version": pricing_version()}
     total_in = max(0, int(input_t))
     price = _tier_for(entry, total_in)
     cached_in = min(total_in, max(0, int(cached_t)))
     creation_in = min(total_in - cached_in, max(0, int(cache_creation_t)))
     uncached_in = total_in - cached_in - creation_in
-    total = (
-        Decimal(uncached_in) * Decimal(str(price["input"]))
-        + Decimal(cached_in) * Decimal(str(price["cached_input"]))
-        + Decimal(creation_in) * Decimal(str(price["cache_creation"]))
-        + Decimal(max(0, int(output_t))) * Decimal(str(price["output"]))
-    )
-    return int(total.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    for name, tokens, unit in (
+        ("uncached_input", uncached_in, price["input"]),
+        ("cached_input", cached_in, price["cached_input"]),
+        ("cache_creation", creation_in, price["cache_creation"]),
+        ("output", max(0, int(output_t)), price["output"]),
+    ):
+        buckets[name] = int(
+            (Decimal(tokens) * Decimal(str(unit))).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+    return {**buckets, "total_micros": sum(buckets.values()), "priced": True,
+            "pricing_version": pricing_version()}
 
 
 def calculate_cost(model: str, input_t: int, output_t: int) -> float:

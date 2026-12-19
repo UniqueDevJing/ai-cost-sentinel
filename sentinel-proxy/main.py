@@ -24,12 +24,17 @@ from proxy.forwarder import (
 )
 from proxy.rate_limit import check_and_acquire
 from tracker.db import (
+    apply_retention,
+    build_daily_rollups,
     export_csv,
+    forecast_exhaustion,
     get_active_reserved_micros,
+    get_attribution_stats,
     get_budget,
     get_daily_cost_micros,
     get_monthly_cost_micros,
     get_recent_calls,
+    get_rollups,
     get_stats,
     init_db,
     release_reservation,
@@ -70,6 +75,12 @@ async def verify_admin(creds: HTTPAuthorizationCredentials = Depends(security)):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    if config.RETENTION_DAYS > 0:
+        deleted = await apply_retention()
+        logger.info(
+            "保留期 %d 天：已生成 daily_rollups 并删除超期原始 calls %d 行",
+            config.RETENTION_DAYS, deleted,
+        )
     if not config.ADMIN_TOKEN:
         logger.warning(
             "未配置 SENTINEL_ADMIN_TOKEN：/sentinel/stats、/calls、/budget、/export/csv 等管理接口将一律返回 403"
@@ -95,7 +106,7 @@ async def lifespan(app: FastAPI):
     logger.info("AI Cost Sentinel 关闭")
 
 
-app = FastAPI(title="AI Cost Sentinel", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="AI Cost Sentinel", version="0.6.0", lifespan=lifespan)
 
 
 async def _stream_with_alert(generator, project: str, lease=None):
@@ -245,13 +256,16 @@ async def proxy_v1(request: Request, path: str):
 async def health():
     return {
         "status": "ok",
-        "version": "0.5.0",
+        "version": "0.6.0",
         "budget_mode": config.BUDGET_MODE,
         "admin_auth": bool(config.ADMIN_TOKEN),
         "project_mapping": bool(config.PROJECTS_MAP),
         "anonymous_mode": config.anonymous_mode(),
         "unpriced_requests": get_unpriced_stats(),
         "timezone": config.TIMEZONE,
+        "pricing_version": config.pricing_version(),
+        "alert_thresholds": list(config.ALERT_THRESHOLDS),
+        "retention_days": config.RETENTION_DAYS,
         "rate_limit": {
             "rpm": config.RATE_LIMIT_RPM,
             "tpm": config.RATE_LIMIT_TPM,
@@ -301,6 +315,8 @@ async def budget_status(project: str = "default", _: bool = Depends(verify_admin
         "monthly_cost": monthly / MICROS,
         "reserved_micros": await get_active_reserved_micros(project),
         "timezone": config.TIMEZONE,
+        "forecast": await forecast_exhaustion(project),
+        "alert_thresholds": list(config.ALERT_THRESHOLDS),
         "daily_pct": round(daily / budget["daily_limit_micros"] * 100, 1) if budget["daily_limit_micros"] > 0 else 0,
         "monthly_pct": round(monthly / budget["monthly_limit_micros"] * 100, 1) if budget["monthly_limit_micros"] > 0 else 0,
     }
@@ -315,6 +331,31 @@ async def export(project: str = "default", days: int = Query(30, ge=1, le=365), 
         media_type="text/csv",
         headers={"content-disposition": f"attachment; filename=sentinel_{project}_{days}d.csv"},
     )
+
+
+@app.get("/sentinel/rollups")
+async def rollups(project: str = "default", days: int = Query(30, ge=1, le=365), _: bool = Depends(verify_admin)):
+    _validate_project(project)
+    return {"rollups": await get_rollups(project, days),
+            "retention_days": config.RETENTION_DAYS}
+
+
+@app.post("/sentinel/rollups/rebuild")
+async def rollups_rebuild(_: bool = Depends(verify_admin)):
+    groups = await build_daily_rollups()
+    deleted = await apply_retention()
+    return {"status": "ok", "rollup_groups": groups, "retention_deleted": deleted}
+
+
+@app.get("/sentinel/attribution")
+async def attribution(project: str = "default", days: int = Query(30, ge=1, le=365),
+                      dimension: str = "user", _: bool = Depends(verify_admin)):
+    _validate_project(project)
+    try:
+        data = await get_attribution_stats(project, days, dimension)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"dimension": dimension, "rows": data}
 
 
 @app.get("/sentinel/compare")

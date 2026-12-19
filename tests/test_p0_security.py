@@ -97,7 +97,7 @@ async def test_health_exposes_anonymous_mode(monkeypatch):
         r = await client.get("/sentinel/health")
     assert r.status_code == 200
     assert r.json()["anonymous_mode"] is False
-    assert r.json()["version"] == "0.5.0"
+    assert r.json()["version"] == "0.6.0"
 
 
 # ============================================================

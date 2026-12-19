@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.6.0] - 2026-12-19
+
+### Added
+- usage/cost 分桶双写：`calls` 新增 `usage_json`/`cost_json`（uncached/
+  cached/cache_creation/output 分项 micro-USD，分项和=总额）与
+  `pricing_version`（记账时固化价格表版本）；旧列保留，旧查询不破
+- 归因扩展：`x-sentinel-user`/`x-sentinel-tags`（≤8）/`x-sentinel-trace-id`/
+  `x-sentinel-properties`（≤8 键、仅标量）落库，不转发上游、不存 prompt；
+  `GET /sentinel/attribution` 按 user/feature/session/trace/tag 聚合
+- `daily_rollups`（本地日×project×model，幂等重算）+ `SENTINEL_RETENTION_DAYS`
+  保留期（默认 0 不删；>0 先建 rollup 再删超期原始行）+ 复合索引；
+  `GET /sentinel/rollups`、`POST /sentinel/rollups/rebuild`
+- 多阈值告警 `SENTINEL_ALERT_THRESHOLDS`（默认 50,80,100，每 scope 只报
+  最高已跨阈值、冷却去重）+ 月预算预计耗尽（近 7 天日均；数据不足
+  返回 unknown 不编造），`/sentinel/budget` 暴露 `forecast`
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

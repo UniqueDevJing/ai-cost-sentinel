@@ -1,22 +1,59 @@
 """透明代理转发器"""
 
 from __future__ import annotations
+
 import asyncio
 import json
 import logging
 import math
+import re
 import time
 import uuid
 
-import httpx
-
 import config
+import httpx
 from config import calculate_cost_micros
 from tracker.db import log_call
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_PREFIXES = ("chat", "completions", "embeddings", "models", "images", "moderations")
+# 白名单根路径（段级精确匹配）：根路径本身或其子路径（段边界）才放行。
+# 旧实现用字符串前缀匹配，chatXYZ / embeddingsXYZ 等伪造路径也会被放行。
+ALLOWED_PATHS = (
+    "chat/completions",
+    "completions",
+    "embeddings",
+    "models",
+    "images",
+    "moderations",
+)
+# 向后兼容别名（旧名语义已收紧为段级匹配，勿再做 startswith 判断）
+ALLOWED_PREFIXES = ALLOWED_PATHS
+
+# 编码后的分隔符/点段：%2f / %5c / %2e 及其组合一律拒绝，防二次解码绕过
+_ENCODED_SEPARATOR_RE = re.compile(r"%(?:2f|5c|2e)", re.IGNORECASE)
+
+
+def is_allowed_path(path: str) -> bool:
+    """段级白名单校验：path 为 /v1 之后的相对路径（可带或不带前导 /）。
+
+    放行：chat/completions、completions、embeddings、models、images、
+    moderations 及其子路径（如 models/gpt-4o、images/generations）。
+    拒绝：chatXYZ 等同前缀伪造、含 .. / . 段、空段（//）、反斜杠、
+    编码分隔符（%2f/%5c/%2e）。
+    """
+    if not path or "\\" in path or _ENCODED_SEPARATOR_RE.search(path):
+        return False
+    normalized = path.removeprefix("/").removesuffix("/")
+    if not normalized:
+        return False
+    segments = normalized.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return False
+    return any(
+        normalized == root or normalized.startswith(root + "/")
+        for root in ALLOWED_PATHS
+    )
 
 # 请求头：逐跳头 + 由代理自己重建的头 + 所有 x-sentinel-*（绝不转发给上游）
 _STRIP_REQUEST_HEADERS = {
@@ -71,7 +108,8 @@ async def forward_request(
     query_params: str = "",
     project: str = "default",
 ) -> dict:
-    request_id = str(uuid.uuid4())[:8]
+    # 全长 uuid：8 位前缀碰撞面过大，且 request_id 是记账幂等键
+    request_id = str(uuid.uuid4())
     start = time.time()
 
     url = f"{config.UPSTREAM_BASE_URL}{path}"

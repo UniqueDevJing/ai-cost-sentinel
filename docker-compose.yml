@@ -15,8 +15,13 @@ services:
       - SENTINEL_BUDGET_MODE=${SENTINEL_BUDGET_MODE:-notify_only}
       - SENTINEL_WEBHOOK_URL=${SENTINEL_WEBHOOK_URL:-}
       - SENTINEL_ALERT_COOLDOWN=${SENTINEL_ALERT_COOLDOWN:-3600}
+      # 数据面匿名放行（默认关）：未配项目映射又配了上游 Key 时无凭证请求 401，
+      # 仅可信内网才设 1
+      - SENTINEL_ALLOW_ANONYMOUS=${SENTINEL_ALLOW_ANONYMOUS:-0}
+      - DB_PATH=/data/sentinel.db
     volumes:
-      - sentinel-data:/app
+      # 只挂数据目录，不遮蔽 /app 代码（镜像升级才能生效）
+      - sentinel-data:/data
     restart: unless-stopped
 
   dashboard:

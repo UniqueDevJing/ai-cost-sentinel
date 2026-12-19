@@ -3,9 +3,9 @@
 import os
 import sqlite3
 from pathlib import Path
+
 import pandas as pd
 import streamlit as st
-from datetime import date, timedelta
 
 DB_PATH = Path(os.environ.get("DB_PATH", Path(__file__).parent.parent / "sentinel-proxy" / "sentinel.db"))
 
@@ -118,7 +118,8 @@ if calls:
 # Export
 st.subheader("导出")
 if st.button("导出 CSV"):
-    import csv, io
+    import csv
+    import io
     export_rows = run_query(
         "SELECT * FROM calls WHERE project=? AND created_at >= datetime('now','-'||?||' days') ORDER BY id DESC",
         (project, days),

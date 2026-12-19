@@ -1,29 +1,36 @@
 """
-AI Cost Sentinel 集成测试
+AI Cost Sentinel 集成测试（默认跳过）
 
-测试通过代理调用真实 API（百炼 qwen-plus）
+通过本地代理调用真实 API，需要：代理已在 localhost:8000 运行、
+BAILIAN_API_KEY 已设置。显式开启：
+    SENTINEL_INTEGRATION=1 python -m pytest tests/test_sentinel.py -v
 """
 
 from __future__ import annotations
 
 import os
 import sys
-import json
 import time
+
 import pytest
-from openai import OpenAI
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "sentinel-proxy"))
 
-# 百炼 API 配置（从环境变量读取，不硬编码密钥）
+# 百炼 API 配置（从环境变量读取，不硬编码密钥与 workspace 端点）
 BAILIAN_KEY = os.environ.get("BAILIAN_API_KEY", "")
-BAILIAN_BASE = os.environ.get("BAILIAN_BASE_URL", "https://ws-eq9tcvlhw5m65ftm.cn-beijing.maas.aliyuncs.com/compatible-mode")
+BAILIAN_BASE = os.environ.get(
+    "BAILIAN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode"
+)
 
-# 如果未设置环境变量，跳过需要真实 API 调用的测试
-NEEDS_REAL_API = bool(BAILIAN_KEY)
+# 集成测试默认跳过：需 SENTINEL_INTEGRATION=1 且配置真实 API Key 才运行，
+# 避免全量 pytest 在无代理/无 Key 环境下必红。
+pytestmark = pytest.mark.skipif(
+    os.environ.get("SENTINEL_INTEGRATION") != "1" or not BAILIAN_KEY,
+    reason="集成测试默认跳过：设置 SENTINEL_INTEGRATION=1 与 BAILIAN_API_KEY 后运行",
+)
 
 # 代理地址
-PROXY_BASE = "http://localhost:8000"
+PROXY_BASE = os.environ.get("SENTINEL_PROXY_BASE", "http://localhost:8000")
 
 # 管理接口需要 Bearer Token（未配置 SENTINEL_ADMIN_TOKEN 时管理接口一律 403）
 ADMIN_TOKEN = os.environ.get("SENTINEL_ADMIN_TOKEN", "")
@@ -31,7 +38,9 @@ ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"} if ADMIN_TOKEN else {
 
 
 def get_client(via_proxy: bool = True):
-    """创建 OpenAI 客户端"""
+    """创建 OpenAI 客户端（惰性导入 openai，未安装时不影响测试收集）"""
+    from openai import OpenAI
+
     if via_proxy:
         return OpenAI(api_key=BAILIAN_KEY, base_url=f"{PROXY_BASE}/v1")
     else:

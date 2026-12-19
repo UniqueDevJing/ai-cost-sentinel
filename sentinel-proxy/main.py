@@ -1,24 +1,31 @@
 """AI Cost Sentinel 代理服务"""
 
 from __future__ import annotations
+
 import asyncio
 import hmac
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Depends, HTTPException
-from fastapi.responses import Response, StreamingResponse, JSONResponse
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-
 import config
-from config import get_unpriced_stats
-from tracker.db import (
-    init_db, get_stats, get_recent_calls, get_budget, setup_budget,
-    export_csv, get_daily_cost_micros, get_monthly_cost_micros,
-)
-from proxy.forwarder import forward_request, ALLOWED_PREFIXES, close_client
-from alerter.budget import check_and_alert, close_client as close_alert_client
+from alerter.budget import check_and_alert
+from alerter.budget import close_client as close_alert_client
 from alerter.loop_guard import loop_guard
+from config import get_unpriced_stats
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from proxy.forwarder import close_client, forward_request, is_allowed_path
+from tracker.db import (
+    export_csv,
+    get_budget,
+    get_daily_cost_micros,
+    get_monthly_cost_micros,
+    get_recent_calls,
+    get_stats,
+    init_db,
+    setup_budget,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -58,9 +65,17 @@ async def lifespan(app: FastAPI):
             "未配置 SENTINEL_ADMIN_TOKEN：/sentinel/stats、/calls、/budget、/export/csv 等管理接口将一律返回 403"
         )
     if not config.PROJECTS_MAP:
-        logger.warning(
-            "未配置凭证→项目映射（SENTINEL_PROJECTS / SENTINEL_PROJECTS_FILE）：所有请求归入 default 项目，客户端自报的 x-sentinel-project 会被忽略"
-        )
+        if config.anonymous_mode():
+            logger.warning(
+                "未配置凭证→项目映射且匿名模式开启（SENTINEL_ALLOW_ANONYMOUS 或 BYOK）："
+                "所有请求归入 default 项目，客户端自报的 x-sentinel-project 会被忽略"
+            )
+        else:
+            logger.warning(
+                "未配置凭证→项目映射且已配上游 Key：数据面 fail-closed，"
+                "无有效凭证的 /v1/* 请求将返回 401（防开放代理）；"
+                "请配置 SENTINEL_PROJECTS，或仅在可信内网显式设置 SENTINEL_ALLOW_ANONYMOUS=1"
+            )
     if config.BUDGET_MODE != "reject":
         logger.warning("SENTINEL_BUDGET_MODE=%s：超预算只告警不拦截", config.BUDGET_MODE)
     logger.info("AI Cost Sentinel 启动")
@@ -70,7 +85,7 @@ async def lifespan(app: FastAPI):
     logger.info("AI Cost Sentinel 关闭")
 
 
-app = FastAPI(title="AI Cost Sentinel", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="AI Cost Sentinel", version="0.4.0", lifespan=lifespan)
 
 
 async def _stream_with_alert(generator, project: str):
@@ -83,7 +98,7 @@ async def _stream_with_alert(generator, project: str):
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
 async def proxy_v1(request: Request, path: str):
-    if not any(path.startswith(p) for p in ALLOWED_PREFIXES):
+    if not is_allowed_path(path):
         return JSONResponse(status_code=404, content={"error": f"路径 /{path} 不被支持"})
     body = await request.body()
 
@@ -188,10 +203,11 @@ async def proxy_v1(request: Request, path: str):
 async def health():
     return {
         "status": "ok",
-        "version": "0.3.0",
+        "version": "0.4.0",
         "budget_mode": config.BUDGET_MODE,
         "admin_auth": bool(config.ADMIN_TOKEN),
         "project_mapping": bool(config.PROJECTS_MAP),
+        "anonymous_mode": config.anonymous_mode(),
         "unpriced_requests": get_unpriced_stats(),
     }
 

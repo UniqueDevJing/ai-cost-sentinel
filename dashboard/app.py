@@ -7,128 +7,165 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-DB_PATH = Path(os.environ.get("DB_PATH", Path(__file__).parent.parent / "sentinel-proxy" / "sentinel.db"))
+from data import (
+    connect_readonly,
+    export_calls_csv,
+    get_overview,
+    get_recent_calls,
+    missing_schema,
+    verify_password,
+)
+
+DB_PATH = Path(
+    os.environ.get("DB_PATH")
+    or Path(__file__).parent.parent / "sentinel-proxy" / "sentinel.db"
+)
+DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 
 st.set_page_config(page_title="AI Cost Sentinel", page_icon="📊", layout="wide")
+
+if DASHBOARD_PASSWORD:
+    if not st.session_state.get("sentinel_authenticated"):
+        st.title("AI Cost Sentinel — 访问验证")
+        password = st.text_input("仪表盘访问密码", type="password")
+        if st.button("登录"):
+            if verify_password(password, DASHBOARD_PASSWORD):
+                st.session_state["sentinel_authenticated"] = True
+                st.rerun()
+            else:
+                st.error("密码错误，请重试")
+        else:
+            st.info("仪表盘已启用密码保护，请输入 DASHBOARD_PASSWORD 后继续。")
+        st.stop()
+
 st.title("AI Cost Sentinel — 成本追踪仪表盘")
 
-conn = sqlite3.connect(str(DB_PATH))
-conn.row_factory = sqlite3.Row
+if not DASHBOARD_PASSWORD:
+    st.caption("未设置 DASHBOARD_PASSWORD：请仅绑定 127.0.0.1，或放到带鉴权的反向代理后。")
 
+if not DB_PATH.is_file():
+    st.info(f"数据库尚不存在：{DB_PATH}")
+    st.caption("先启动 sentinel-proxy 并发送至少一次请求，数据库与数据表会自动创建。")
+    st.stop()
 
-def run_query(query: str, params=()):
-    return [dict(r) for r in conn.execute(query, params).fetchall()]
+try:
+    conn = connect_readonly(DB_PATH)
+except (sqlite3.Error, OSError) as exc:
+    st.error(f"无法只读打开数据库 {DB_PATH}: {exc}")
+    st.stop()
 
+try:
+    try:
+        problems = missing_schema(conn)
+    except sqlite3.Error as exc:
+        st.error(f"无法读取数据库结构（文件可能损坏或不是 SQLite 库）：{exc}")
+        st.stop()
+    if problems:
+        st.error("数据库结构不完整，无法展示数据：")
+        for problem in problems:
+            st.write(f"- {problem}")
+        st.caption("请先启动最新版 sentinel-proxy 完成自动迁移（init_db / _migrate）。")
+        st.stop()
 
-# Sidebar — project & date filter
-st.sidebar.header("筛选")
-project = st.sidebar.text_input("项目名称", "default")
-days = st.sidebar.slider("统计天数", 1, 90, 30)
+    st.sidebar.header("筛选")
+    project = st.sidebar.text_input("项目名称", "default")
+    days = st.sidebar.slider("统计天数", 1, 365, 30)
+    st.sidebar.caption(f"数据库：{DB_PATH}")
+    if DASHBOARD_PASSWORD and st.sidebar.button("退出登录"):
+        st.session_state.pop("sentinel_authenticated", None)
+        st.rerun()
 
-# Top metrics
-rows = run_query(
-    "SELECT COUNT(*) as calls, COALESCE(SUM(cost_usd),0) as cost, "
-    "COUNT(DISTINCT model) as models "
-    "FROM calls WHERE project=? AND created_at >= datetime('now','-'||?||' days')",
-    (project, days),
-)
-r = rows[0]
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("总调用次数", r["calls"])
-col2.metric("总费用", f"${r['cost']:.4f}")
-col3.metric("使用模型数", r["models"])
+    try:
+        overview = get_overview(conn, project, days)
+        recent = get_recent_calls(conn, project, limit=50)
+    except sqlite3.Error as exc:
+        st.error(f"读取数据失败：{exc}")
+        st.caption("可先启动/升级 sentinel-proxy 触发表结构迁移，再刷新本页。")
+        st.stop()
 
-# Budget check
-budget_row = run_query("SELECT * FROM budgets WHERE project=?", (project,))
-daily_limit = budget_row[0]["daily_limit"] if budget_row else 5.0
-monthly_limit = budget_row[0]["monthly_limit"] if budget_row else 50.0
+    summary = overview["summary"]
+    budget = overview["budget"]
 
-daily_cost = run_query(
-    "SELECT COALESCE(SUM(cost_usd),0) as t FROM calls WHERE project=? AND DATE(created_at)=DATE('now')",
-    (project,),
-)[0]["t"]
-monthly_cost = run_query(
-    "SELECT COALESCE(SUM(cost_usd),0) as t FROM calls WHERE project=? AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now')",
-    (project,),
-)[0]["t"]
+    st.caption(f"预算与日切时区：{budget['timezone_name']}")
 
-daily_pct = daily_cost / daily_limit * 100 if daily_limit > 0 else 0
-monthly_pct = monthly_cost / monthly_limit * 100 if monthly_limit > 0 else 0
-status = "🟢 正常"
-if daily_pct >= 100 or monthly_pct >= 100:
-    status = "🔴 超支"
-elif daily_pct >= 80 or monthly_pct >= 80:
-    status = "🟡 警告"
-col4.metric("预算状态", status)
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("总调用次数", summary["calls"])
+    col2.metric("总费用", f"${summary['cost_usd']:.6f}")
+    col3.metric("使用模型数", summary["models"])
+    col4.metric("失败调用", summary["failed_calls"])
+    col5.metric("预算状态", budget["status"])
 
-# Budget gauges
-st.subheader("预算使用情况")
-cg1, cg2 = st.columns(2)
-with cg1:
-    st.caption(f"今日: ${daily_cost:.3f} / ${daily_limit:.2f}")
-    st.progress(min(daily_pct / 100, 1.0))
-with cg2:
-    st.caption(f"本月: ${monthly_cost:.3f} / ${monthly_limit:.2f}")
-    st.progress(min(monthly_pct / 100, 1.0))
+    if summary["unpriced_calls"] > 0:
+        models = "、".join(summary["unpriced_models"][:8]) or "未知模型"
+        st.warning(
+            f"有 {summary['unpriced_calls']} 次调用疑似未计价（cost=0 且 priced=false）：{models}。"
+            "请检查 pricing.json 或运行 scripts/sync_litellm_pricing.py。"
+        )
+    if summary["estimated_calls"] > 0:
+        st.info(
+            f"有 {summary['estimated_calls']} 次调用上游未返回 usage，"
+            "费用与 token 为本地估算（usage_source=estimated），请勿当作真实账单。"
+        )
 
-# Charts
-st.subheader("费用趋势")
-chart_data = run_query(
-    "SELECT DATE(created_at) as day, SUM(cost_usd) as cost, COUNT(*) as calls "
-    "FROM calls WHERE project=? AND created_at >= datetime('now','-'||?||' days') "
-    "GROUP BY DATE(created_at) ORDER BY day",
-    (project, days),
-)
-if chart_data:
-    df_chart = pd.DataFrame(chart_data)
-    c1, c2 = st.columns(2)
-    with c1:
-        st.line_chart(df_chart.set_index("day")["cost"], use_container_width=True)
-    with c2:
-        st.bar_chart(df_chart.set_index("day")["calls"], use_container_width=True)
+    st.subheader("预算使用情况")
+    if budget["is_default"]:
+        st.caption("该项目未显式设置预算，以下按内置默认值（日 $5 / 月 $50）展示。")
+    cg1, cg2 = st.columns(2)
+    with cg1:
+        st.caption(f"今日: ${budget['daily_cost']:.4f} / ${budget['daily_limit']:.2f} ({budget['daily_pct']}%)")
+        st.progress(min(max(budget["daily_pct"] / 100, 0.0), 1.0))
+    with cg2:
+        st.caption(f"本月: ${budget['monthly_cost']:.4f} / ${budget['monthly_limit']:.2f} ({budget['monthly_pct']}%)")
+        st.progress(min(max(budget["monthly_pct"] / 100, 0.0), 1.0))
 
-# Model breakdown
-st.subheader("模型成本占比")
-model_data = run_query(
-    "SELECT model, SUM(cost_usd) as cost, COUNT(*) as calls "
-    "FROM calls WHERE project=? AND created_at >= datetime('now','-'||?||' days') "
-    "GROUP BY model ORDER BY cost DESC",
-    (project, days),
-)
-if model_data:
-    df_model = pd.DataFrame(model_data)
-    c1, c2 = st.columns(2)
-    with c1:
-        st.dataframe(df_model, use_container_width=True, hide_index=True)
-    with c2:
-        if len(df_model) > 0 and df_model["cost"].sum() > 0:
-            st.bar_chart(df_model.set_index("model")["cost"], use_container_width=True)
+    st.subheader("费用趋势")
+    if overview["by_day"]:
+        df_day = pd.DataFrame(overview["by_day"]).set_index("day")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.line_chart(df_day["cost_usd"], use_container_width=True)
+        with c2:
+            st.bar_chart(df_day["calls"], use_container_width=True)
+    else:
+        st.info("所选时间范围内暂无调用记录。")
 
-# Recent calls
-st.subheader("最近调用记录")
-calls = run_query(
-    "SELECT created_at, model, endpoint, input_tokens, output_tokens, cost_usd, latency_ms, status_code "
-    "FROM calls WHERE project=? ORDER BY id DESC LIMIT 50",
-    (project,),
-)
-if calls:
-    df_calls = pd.DataFrame(calls)
-    st.dataframe(df_calls, use_container_width=True, hide_index=True)
+    st.subheader("模型成本占比")
+    if overview["by_model"]:
+        df_model = pd.DataFrame(overview["by_model"])[
+            ["model", "calls", "input_tokens", "output_tokens", "cached_tokens", "cost_usd"]
+        ]
+        c1, c2 = st.columns(2)
+        with c1:
+            st.dataframe(df_model, use_container_width=True, hide_index=True)
+        with c2:
+            if df_model["cost_usd"].sum() > 0:
+                st.bar_chart(df_model.set_index("model")["cost_usd"], use_container_width=True)
+            else:
+                st.info("费用均为 $0（可能未计价或为免费模型）。")
+    else:
+        st.info("暂无模型统计数据。")
 
-# Export
-st.subheader("导出")
-if st.button("导出 CSV"):
-    import csv
-    import io
-    export_rows = run_query(
-        "SELECT * FROM calls WHERE project=? AND created_at >= datetime('now','-'||?||' days') ORDER BY id DESC",
-        (project, days),
+    st.subheader("最近调用记录")
+    if recent:
+        df_calls = pd.DataFrame(recent)[
+            [
+                "created_at", "request_id", "model", "endpoint", "status_code", "error_msg",
+                "input_tokens", "output_tokens", "cached_tokens", "cost_usd", "usage_source",
+                "latency_ms", "ttft_ms", "feature", "session_id",
+            ]
+        ]
+        st.dataframe(df_calls, use_container_width=True, hide_index=True)
+    else:
+        st.info("暂无调用记录。")
+
+    st.subheader("导出")
+    csv_text = export_calls_csv(conn, project, days)
+    st.download_button(
+        "下载 CSV",
+        data=("\ufeff" + csv_text).encode("utf-8"),
+        file_name=f"sentinel_{project}_{days}d.csv",
+        mime="text/csv",
+        disabled=not csv_text.strip().splitlines()[1:],
     )
-    if export_rows:
-        out = io.StringIO()
-        w = csv.DictWriter(out, fieldnames=export_rows[0].keys())
-        w.writeheader()
-        w.writerows(export_rows)
-        st.download_button("下载 CSV", out.getvalue(), f"sentinel_{project}_{days}d.csv", "text/csv")
-
-conn.close()
+finally:
+    conn.close()

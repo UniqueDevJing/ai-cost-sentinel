@@ -4,7 +4,8 @@ services:
   sentinel-proxy:
     build: ./sentinel-proxy
     ports:
-      - "${SENTINEL_PORT:-8000}:8000"
+      # 默认只监听本机回环地址；需局域网/公网访问时显式设置 SENTINEL_BIND_HOST
+      - "${SENTINEL_BIND_HOST:-127.0.0.1}:${SENTINEL_PORT:-8000}:8000"
     environment:
       - UPSTREAM_BASE_URL=${UPSTREAM_BASE_URL:-https://api.openai.com/v1}
       - UPSTREAM_API_KEY=${UPSTREAM_API_KEY:-}
@@ -27,11 +28,14 @@ services:
   dashboard:
     build: ./dashboard
     ports:
-      - "${DASHBOARD_PORT:-8501}:8501"
+      # 默认只监听本机回环地址；对外暴露前请设置 DASHBOARD_PASSWORD 并使用 HTTPS/反向代理
+      - "${DASHBOARD_BIND_HOST:-127.0.0.1}:${DASHBOARD_PORT:-8501}:8501"
     volumes:
       - sentinel-data:/data
     environment:
       - DB_PATH=/data/sentinel.db
+      - SENTINEL_TIMEZONE=${SENTINEL_TIMEZONE:-Asia/Shanghai}
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-}
     depends_on:
       - sentinel-proxy
     restart: unless-stopped

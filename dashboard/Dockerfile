@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py .
+COPY app.py data.py ./
 
 # 非 root 运行（streamlit 需要可写的 HOME）
 RUN useradd --create-home --uid 10001 sentinel \

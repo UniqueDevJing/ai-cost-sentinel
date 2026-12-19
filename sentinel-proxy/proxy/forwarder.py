@@ -178,7 +178,11 @@ async def forward_request(
             resp = await client.send(req, stream=True)
         except Exception as e:
             logger.error("转发失败: %s", e)
-            await release_reservation(reservation_id)
+            await _log_upstream_failure(
+                request_id=request_id, path=path, project=project, model=model,
+                start=start, error=str(e), feature=feature, session_id=session_id,
+                attribution=attribution, reservation_id=reservation_id,
+            )
             return _error_result(str(e), model, request_id)
 
         return {
@@ -201,7 +205,11 @@ async def forward_request(
         resp = await client.request(method, url, headers=fwd_headers, content=body)
     except Exception as e:
         logger.error("转发失败: %s", e)
-        await release_reservation(reservation_id)
+        await _log_upstream_failure(
+            request_id=request_id, path=path, project=project, model=model,
+            start=start, error=str(e), feature=feature, session_id=session_id,
+            attribution=attribution, reservation_id=reservation_id,
+        )
         return _error_result(str(e), model, request_id)
 
     result = _parse_normal_response(resp)
@@ -245,6 +253,48 @@ async def forward_request(
     result["request_id"] = request_id
     result["latency_ms"] = latency
     return result
+
+
+async def _log_upstream_failure(
+    *,
+    request_id: str,
+    path: str,
+    project: str,
+    model: str,
+    start: float,
+    error: str,
+    feature: str = "",
+    session_id: str = "",
+    attribution: dict | None = None,
+    reservation_id: str = "",
+) -> None:
+    """上游连接失败也要落一条 502 记录并释放预留，便于排查与对账。"""
+    latency = int((time.time() - start) * 1000)
+    try:
+        await log_call(
+            model=model or "unknown",
+            endpoint=path,
+            input_tokens=0,
+            output_tokens=0,
+            cost_micros=0,
+            usage_source="",
+            latency_ms=latency,
+            ttft_ms=0,
+            feature=feature,
+            session_id=session_id,
+            **(attribution or {}),
+            status_code=502,
+            project=project,
+            request_id=request_id,
+            error_msg=error,
+        )
+    except Exception:
+        logger.exception("记录上游失败调用失败")
+    if reservation_id:
+        try:
+            await release_reservation(reservation_id)
+        except Exception:
+            logger.exception("释放预算预留失败")
 
 
 def _error_result(error: str, model: str, request_id: str) -> dict:
@@ -364,9 +414,12 @@ async def _stream_and_track(
             if state.ttft_ms == 0 and chunk.strip():
                 state.ttft_ms = max(1, int((time.time() - start) * 1000))
             buffer += chunk
-            while b"\n\n" in buffer:
-                frame, buffer = buffer.split(b"\n\n", 1)
-                out = _handle_frame(frame + b"\n\n", state, want_usage)
+            while True:
+                split = _split_sse_frame(buffer)
+                if split is None:
+                    break
+                raw_frame, buffer = split
+                out = _handle_frame(raw_frame, state, want_usage)
                 if out:
                     yield out
             if len(buffer) > _MAX_FRAME_BYTES:
@@ -457,6 +510,19 @@ async def _finalize_stream(
     except Exception:
         # 落账失败时保留预留至 TTL 过期，避免预算被静默低估
         logger.exception("记录流式调用失败")
+
+
+def _split_sse_frame(buffer: bytes) -> tuple[bytes, bytes] | None:
+    """切出最早结束的一帧 SSE（保留原始分隔符，兼容 LF 与 CRLF）。"""
+    crlf = buffer.find(b"\r\n\r\n")
+    lf = buffer.find(b"\n\n")
+    if crlf == -1 and lf == -1:
+        return None
+    if crlf != -1 and (lf == -1 or crlf < lf):
+        end = crlf + 4
+    else:
+        end = lf + 2
+    return buffer[:end], buffer[end:]
 
 
 def _handle_frame(raw: bytes, state: _StreamState, want_usage: bool) -> bytes | None:

@@ -80,7 +80,7 @@ cp .env.example .env    # 填好 UPSTREAM_BASE_URL / UPSTREAM_API_KEY / SENTINEL
 # 注意：配了 UPSTREAM_API_KEY 又未配 SENTINEL_PROJECTS 时数据面默认 fail-closed（无凭证 401），
 # 客户端需出示映射凭证（或上游 Key 本身）；仅可信内网才设 SENTINEL_ALLOW_ANONYMOUS=1
 docker compose up -d --build
-# 代理 :8000 · 仪表盘 :8501
+# 代理 :8000 · 仪表盘 :8501（默认仅绑定 127.0.0.1；远程访问需设置 BIND_HOST/DASHBOARD_PASSWORD 并加 HTTPS）
 ```
 
 </details>
@@ -211,6 +211,9 @@ flowchart TB
 | `SENTINEL_ALERT_THRESHOLDS` | `50,80,100` | 多阈值告警百分比（逗号分隔）；每 scope 只报已跨过的最高阈值，冷却期内同阈值不重复 |
 | `SENTINEL_RETENTION_DAYS` | `0`（不删） | 原始 `calls` 保留天数；>0 时启动/手动重建先生成 `daily_rollups` 再删超期行，聚合不丢 |
 | `DB_PATH` | `sentinel-proxy/sentinel.db` | SQLite 库路径（代理与仪表盘共用；Docker 下为 `/data/sentinel.db`） |
+| `SENTINEL_BIND_HOST` / `SENTINEL_PORT` | `127.0.0.1` / `8000` | Compose 代理发布地址；默认仅本机回环，对外暴露请显式改 `0.0.0.0` 并做好网络鉴权 |
+| `DASHBOARD_BIND_HOST` / `DASHBOARD_PORT` | `127.0.0.1` / `8501` | Compose 仪表盘发布地址；默认仅本机回环 |
+| `DASHBOARD_PASSWORD` | 空 | 仪表盘访问密码（设置后需先登录）；对外暴露时务必设置并配合 HTTPS/反向代理 |
 
 > `reject` 模式按「估算输入 + `max_tokens`（封顶 32768）」预留占额，实际成本落账后提交预留；
 > 估算偏大时可能提前拒绝（宁可早拒不超支），可调 `SENTINEL_RESERVE_*` 或让客户端带准确的 `max_tokens`。
@@ -340,10 +343,13 @@ streamlit run dashboard/app.py   # → http://localhost:8501
 
 ![dashboard](demo.png)
 
-- 侧边栏按项目与天数筛选
-- 顶部指标：总调用次数 / 总费用 / 使用模型数
-- 预算水位：日/月占比，≥80% 预警、≥100% 标红
-- 趋势折线、按模型费用分布（详见 `dashboard/app.py`）
+- 侧边栏按项目与天数筛选；数据库不存在 / 结构未迁移 / 读取失败 / 无数据时有明确提示
+- 顶部指标：总调用次数 / 总费用（micro-USD 换算）/ 使用模型数 / 失败调用数 / 预算状态
+- 预算水位：日/月占比，≥80% 预警、≥100% 标红；按 `SENTINEL_TIMEZONE` 切日，与代理口径一致
+- 对 `usage_source=estimated`（本地估算）与疑似未计价调用（`priced=false`）给出显式提示
+- 最近调用含 request_id、status_code、error_msg、usage_source、TTFT、cached_tokens 等
+- 设置 `DASHBOARD_PASSWORD` 后启用密码门禁（`hmac.compare_digest` 比较）；未设置时请仅监听回环地址
+- 趋势折线、按模型费用分布、CSV 导出（详见 `dashboard/app.py` 与纯数据层 `dashboard/data.py`）
 
 ## 测试与质量
 

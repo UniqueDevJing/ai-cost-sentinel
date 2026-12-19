@@ -7,6 +7,12 @@
   compose 默认传空串导致价格表 0 条、全部调用按零成本记录）；价格规则数
   为 0 时启动 fail-fast；`/sentinel/health` 暴露 `pricing_rules` 并在
   0 条时返回 `status=degraded`；compose 默认指向 `/app/pricing.json`
+- Dashboard 重写并拆出纯 stdlib 数据层：只读连接、缺库/缺表/损坏/空数据
+  均有明确状态；费用改按 `cost_micros` 计算；展示失败调用、`usage_source`、
+  疑似未计价与估算用量提示；预算按 `SENTINEL_TIMEZONE` 切日；最近调用含
+  request_id/error_msg/TTFT/feature 等字段；支持 `DASHBOARD_PASSWORD`
+- Compose 端口默认只绑定 `127.0.0.1`（`SENTINEL_BIND_HOST` /
+  `DASHBOARD_BIND_HOST` 可覆盖），避免代理与无鉴权仪表盘默认暴露到所有网卡
 
 ## [0.6.0] - 2026-12-19
 

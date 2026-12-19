@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- `SENTINEL_PRICING_FILE` 为空字符串时回退默认 `pricing.json`（此前
+  compose 默认传空串导致价格表 0 条、全部调用按零成本记录）；价格规则数
+  为 0 时启动 fail-fast；`/sentinel/health` 暴露 `pricing_rules` 并在
+  0 条时返回 `status=degraded`；compose 默认指向 `/app/pricing.json`
+
 ## [0.6.0] - 2026-12-19
 
 ### Added

@@ -74,6 +74,14 @@ async def verify_admin(creds: HTTPAuthorizationCredentials = Depends(security)):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 价格表为空时拒绝启动：静默以零成本运行会让预算/告警全部失效
+    if config.pricing_entry_count() == 0:
+        message = (
+            f"价格表为空或加载失败（SENTINEL_PRICING_FILE={config.PRICING_FILE!r}），"
+            "拒绝以零成本模式启动；请检查价格表路径/JSON 后重试"
+        )
+        logger.error(message)
+        raise RuntimeError(message)
     await init_db()
     if config.RETENTION_DAYS > 0:
         deleted = await apply_retention()
@@ -254,8 +262,9 @@ async def proxy_v1(request: Request, path: str):
 
 @app.get("/sentinel/health")
 async def health():
+    pricing_rules = config.pricing_entry_count()
     return {
-        "status": "ok",
+        "status": "ok" if pricing_rules > 0 else "degraded",
         "version": "0.6.0",
         "budget_mode": config.BUDGET_MODE,
         "admin_auth": bool(config.ADMIN_TOKEN),
@@ -264,6 +273,7 @@ async def health():
         "unpriced_requests": get_unpriced_stats(),
         "timezone": config.TIMEZONE,
         "pricing_version": config.pricing_version(),
+        "pricing_rules": pricing_rules,
         "alert_thresholds": list(config.ALERT_THRESHOLDS),
         "retention_days": config.RETENTION_DAYS,
         "rate_limit": {

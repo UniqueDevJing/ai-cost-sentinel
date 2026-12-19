@@ -111,9 +111,10 @@ ALERT_THRESHOLDS = _parse_alert_thresholds(os.getenv("SENTINEL_ALERT_THRESHOLDS"
 ALLOW_ANONYMOUS = _env_bool("SENTINEL_ALLOW_ANONYMOUS", False)
 
 # 价格表外置为 JSON：键为模型名或 provider/model，支持前缀与正则匹配
-PRICING_FILE = os.getenv(
-    "SENTINEL_PRICING_FILE", str(Path(__file__).with_name("pricing.json"))
-)
+_DEFAULT_PRICING_FILE = str(Path(__file__).with_name("pricing.json"))
+# 兼容 compose/env 里写成 SENTINEL_PRICING_FILE= 的空值：空串曾把路径变成 "."
+# 导致价格表加载失败、所有调用按零成本记录。
+PRICING_FILE = (os.getenv("SENTINEL_PRICING_FILE") or "").strip() or _DEFAULT_PRICING_FILE
 
 # 凭证 → project 的服务端映射（项目身份只从凭证解析，不信任客户端自报头）
 PROJECTS_FILE = os.getenv("SENTINEL_PROJECTS_FILE", "")
@@ -192,7 +193,7 @@ def load_pricing(path: str | None = None) -> dict:
     匹配顺序：overrides 精确键 → models 精确键 → prefixes（长的优先）→ patterns。
     overrides 是人工定价，同步脚本不得覆盖（见 scripts/sync_litellm_pricing.py）。
     """
-    path = path or PRICING_FILE
+    path = (path or "").strip() or PRICING_FILE
     exact: dict[str, dict] = {}
     prefixes: list[tuple[str, dict]] = []
     patterns: list[tuple[re.Pattern, dict]] = []
@@ -242,6 +243,14 @@ _PRICING = load_pricing()
 
 def pricing_version() -> str:
     return str(_PRICING.get("version") or "none")
+
+
+def pricing_entry_count(table: dict | None = None) -> int:
+    """当前生效的价格规则数（精确键 + 前缀 + 正则）；0 表示价格表完全不可用。"""
+    table = _PRICING if table is None else table
+    return len(table.get("exact") or {}) + len(table.get("prefixes") or []) + len(
+        table.get("patterns") or []
+    )
 
 # 向后兼容：只包含精确键，值为 (input, output) 元组。注意不再有 "default" 兜底价。
 PRICING: dict[str, tuple[float, float]] = {

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import os
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiosqlite
+import config
 
 # DB_PATH 环境变量可覆盖（Docker 下指向数据卷 /data/sentinel.db，
 # 不再把整个 /app 代码目录做成持久卷）；默认仍为 sentinel-proxy/sentinel.db
 DB_PATH = Path(os.getenv("DB_PATH") or Path(__file__).parent.parent / "sentinel.db")
+UTC = timezone.utc  # datetime.UTC 需 3.11+，CI 含 3.10 故用别名
 MICROS = 1_000_000  # 1 USD = 1_000_000 micro-USD
 _pool = None
 
@@ -41,6 +47,7 @@ async def init_db():
             input_tokens INTEGER NOT NULL DEFAULT 0,
             output_tokens INTEGER NOT NULL DEFAULT 0,
             cached_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
             cost_usd REAL NOT NULL DEFAULT 0.0,
             cost_micros INTEGER NOT NULL DEFAULT 0,
             usage_source TEXT NOT NULL DEFAULT '',
@@ -63,6 +70,21 @@ async def init_db():
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS budget_reservations (
+            id TEXT PRIMARY KEY,
+            project TEXT NOT NULL,
+            amount_micros INTEGER NOT NULL DEFAULT 0,
+            actual_micros INTEGER,
+            status TEXT NOT NULL DEFAULT 'reserved',
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL
+        )
+    """)
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reservations_project "
+        "ON budget_reservations(project, status, expires_at)"
+    )
     await _migrate(db)
     await db.execute("CREATE INDEX IF NOT EXISTS idx_calls_project ON calls(project)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_calls_created ON calls(created_at)")
@@ -82,6 +104,10 @@ async def _migrate(db):
         await db.execute("ALTER TABLE calls ADD COLUMN usage_source TEXT NOT NULL DEFAULT ''")
     if "cached_tokens" not in calls_cols:
         await db.execute("ALTER TABLE calls ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0")
+    if "cache_creation_tokens" not in calls_cols:
+        await db.execute(
+            "ALTER TABLE calls ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0"
+        )
     if "ttft_ms" not in calls_cols:
         await db.execute("ALTER TABLE calls ADD COLUMN ttft_ms INTEGER NOT NULL DEFAULT 0")
     if "feature" not in calls_cols:
@@ -127,9 +153,10 @@ async def log_call(**kw):
     await db.execute(
         """INSERT OR IGNORE INTO calls
            (request_id, project, model, endpoint, input_tokens, output_tokens, cached_tokens,
+            cache_creation_tokens,
             cost_usd, cost_micros, usage_source, latency_ms, ttft_ms, feature, session_id,
             status_code, error_msg)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             kw.get("request_id", ""),
             kw.get("project", "default"),
@@ -138,6 +165,7 @@ async def log_call(**kw):
             kw.get("input_tokens", 0),
             kw.get("output_tokens", 0),
             kw.get("cached_tokens", 0),
+            kw.get("cache_creation_tokens", 0),
             micros / MICROS,
             micros,
             kw.get("usage_source", ""),
@@ -171,17 +199,26 @@ async def get_stats(project: str, days: int = 30):
         by_model.append(d)
 
     cur = await db.execute(
-        """SELECT DATE(created_at) as day, SUM(cost_micros) as daily_cost_micros,
-                  COUNT(*) as call_count
-           FROM calls
-           WHERE project=? AND created_at >= datetime('now','-'||?||' days')
-           GROUP BY DATE(created_at) ORDER BY day""",
+        """SELECT created_at, cost_micros FROM calls
+           WHERE project=? AND created_at >= datetime('now','-'||?||' days')""",
         (project, days),
     )
-    by_day = []
+    tz = config.get_timezone()
+    by_day_map: dict[str, dict] = {}
     for r in await cur.fetchall():
-        d = dict(r)
-        d["daily_cost_micros"] = int(d.get("daily_cost_micros") or 0)
+        try:
+            ts = datetime.strptime(str(r["created_at"]), "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=UTC
+            )
+            day = ts.astimezone(tz).strftime("%Y-%m-%d")
+        except ValueError:
+            day = str(r["created_at"])[:10]
+        bucket = by_day_map.setdefault(day, {"day": day, "daily_cost_micros": 0, "call_count": 0})
+        bucket["daily_cost_micros"] += int(r["cost_micros"] or 0)
+        bucket["call_count"] += 1
+    by_day = []
+    for day in sorted(by_day_map):
+        d = by_day_map[day]
         d["daily_cost"] = d["daily_cost_micros"] / MICROS
         by_day.append(d)
 
@@ -198,7 +235,7 @@ async def get_stats(project: str, days: int = 30):
 async def get_recent_calls(limit: int = 50, project: str = None):
     db = await get_db()
     q = """SELECT id, request_id, project, model, endpoint, input_tokens,
-                  output_tokens, cached_tokens, cost_usd, cost_micros, usage_source,
+                  output_tokens, cached_tokens, cache_creation_tokens, cost_usd, cost_micros, usage_source,
                   latency_ms, ttft_ms, feature, session_id, status_code, error_msg, created_at
            FROM calls"""
     params = []
@@ -212,6 +249,12 @@ async def get_recent_calls(limit: int = 50, project: str = None):
 
 
 async def setup_budget(project: str, daily: float, monthly: float):
+    daily, monthly = float(daily), float(monthly)
+    for name, val in (("daily", daily), ("monthly", monthly)):
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"预算 {name} 必须是非负有限数，收到 {val!r}（0 表示该维度不限）")
+    if daily > 0 and monthly > 0 and daily > monthly:
+        raise ValueError(f"日预算 {daily} 不能大于月预算 {monthly}")
     db = await get_db()
     daily_micros = int(round(float(daily) * MICROS))
     monthly_micros = int(round(float(monthly) * MICROS))
@@ -250,22 +293,48 @@ async def get_budget(project: str):
     return d
 
 
-async def get_daily_cost_micros(project: str) -> int:
-    db = await get_db()
+def _period_bounds_utc(period: str, now: datetime | None = None) -> tuple[str, str]:
+    """按 SENTINEL_TIMEZONE 计算当日/当月的 [start, end) 并换算为 UTC 字符串。
+
+    created_at 以 UTC 存储（SQLite CURRENT_TIMESTAMP），聚合必须先把本地
+    划界换算到 UTC，否则切日时刻与用户时区错位。
+    """
+    tz = config.get_timezone()
+    local_now = (now or datetime.now(UTC)).astimezone(tz)
+    if period == "day":
+        start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_local = start_local + timedelta(days=1)
+    elif period == "month":
+        start_local = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if start_local.month == 12:
+            end_local = start_local.replace(year=start_local.year + 1, month=1)
+        else:
+            end_local = start_local.replace(month=start_local.month + 1)
+    else:
+        raise ValueError(f"未知 period: {period!r}")
+    fmt = "%Y-%m-%d %H:%M:%S"
+    return (
+        start_local.astimezone(UTC).strftime(fmt),
+        end_local.astimezone(UTC).strftime(fmt),
+    )
+
+
+async def _period_cost_micros(db, project: str, period: str) -> int:
+    start, end = _period_bounds_utc(period)
     cur = await db.execute(
-        "SELECT COALESCE(SUM(cost_micros),0) as t FROM calls WHERE project=? AND DATE(created_at)=DATE('now')",
-        (project,),
+        "SELECT COALESCE(SUM(cost_micros),0) as t FROM calls "
+        "WHERE project=? AND created_at>=? AND created_at<?",
+        (project, start, end),
     )
     return int((await cur.fetchone())["t"])
+
+
+async def get_daily_cost_micros(project: str) -> int:
+    return await _period_cost_micros(await get_db(), project, "day")
 
 
 async def get_monthly_cost_micros(project: str) -> int:
-    db = await get_db()
-    cur = await db.execute(
-        "SELECT COALESCE(SUM(cost_micros),0) as t FROM calls WHERE project=? AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now')",
-        (project,),
-    )
-    return int((await cur.fetchone())["t"])
+    return await _period_cost_micros(await get_db(), project, "month")
 
 
 async def get_daily_cost(project: str) -> float:
@@ -308,3 +377,133 @@ async def export_csv(project: str, days: int = 30) -> str:
             r["created_at"],
         ])
     return out.getvalue()
+
+
+# ============================================================
+# 预算预留 reserve → commit/release（仅 reject 模式使用）
+# ============================================================
+# 旧 reject 只在请求前查已落账成本，并发请求会同时通过检查再一起超支。
+# 预留把「估算金额」先占额：同一 SQLite 事务内清理过期预留、汇总
+# 已落账 + 活跃预留、判断并插入，BEGIN IMMEDIATE 串行化写事务，
+# 并发下超支被估算误差有界（实际成本仍以 log_call 落账为准）。
+
+async def _reservation_conn():
+    """预留专用连接：独立事务边界，避免与共享连接的其它语句交错。"""
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    conn = await aiosqlite.connect(DB_PATH, timeout=10.0)
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute("PRAGMA busy_timeout=10000")
+    return conn
+
+
+async def reserve_budget(project: str, amount_micros: int) -> dict:
+    """尝试预留 amount_micros。返回 {ok, reservation_id?, scope?, ...水位}。
+
+    拒绝条件（limit>0 的维度）：已落账+活跃预留 >= limit，或加上本次
+    预留后 > limit。amount=0（缺价/无 body）时只做已超限检查。
+    """
+    amount = max(0, int(amount_micros))
+    now = time.time()
+    conn = await _reservation_conn()
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        await conn.execute(
+            "UPDATE budget_reservations SET status='expired' "
+            "WHERE status='reserved' AND expires_at<?",
+            (now,),
+        )
+        cur = await conn.execute("SELECT * FROM budgets WHERE project=?", (project,))
+        row = await cur.fetchone()
+        if row is None:
+            daily_limit, monthly_limit = 5 * MICROS, 50 * MICROS
+        else:
+            daily_limit = int(row["daily_limit_micros"] or round(float(row["daily_limit"]) * MICROS))
+            monthly_limit = int(
+                row["monthly_limit_micros"] or round(float(row["monthly_limit"]) * MICROS)
+            )
+        cur = await conn.execute(
+            "SELECT COALESCE(SUM(amount_micros),0) as t FROM budget_reservations "
+            "WHERE project=? AND status='reserved' AND expires_at>=?",
+            (project, now),
+        )
+        reserved = int((await cur.fetchone())["t"])
+        daily = await _period_cost_micros(conn, project, "day")
+        monthly = await _period_cost_micros(conn, project, "month")
+        for scope, spent, limit in (
+            ("daily", daily, daily_limit),
+            ("monthly", monthly, monthly_limit),
+        ):
+            if limit > 0 and (spent + reserved >= limit or spent + reserved + amount > limit):
+                await conn.rollback()
+                return {
+                    "ok": False,
+                    "scope": scope,
+                    "spent_micros": spent,
+                    "reserved_micros": reserved,
+                    "limit_micros": limit,
+                    "amount_micros": amount,
+                }
+        reservation_id = str(uuid.uuid4())
+        await conn.execute(
+            "INSERT INTO budget_reservations "
+            "(id, project, amount_micros, status, created_at, expires_at) "
+            "VALUES (?,?,?,'reserved',?,?)",
+            (reservation_id, project, amount, now, now + config.RESERVATION_TTL),
+        )
+        await conn.commit()
+        return {
+            "ok": True,
+            "reservation_id": reservation_id,
+            "amount_micros": amount,
+            "daily_spent_micros": daily,
+            "monthly_spent_micros": monthly,
+            "reserved_micros": reserved,
+        }
+    finally:
+        await conn.close()
+
+
+async def commit_reservation(reservation_id: str, actual_micros: int) -> None:
+    """请求成功落账后提交预留（占额释放，实际成本已计入 calls）。"""
+    if not reservation_id:
+        return
+    conn = await _reservation_conn()
+    try:
+        await conn.execute(
+            "UPDATE budget_reservations SET status='committed', actual_micros=? "
+            "WHERE id=? AND status='reserved'",
+            (int(actual_micros), reservation_id),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+
+async def release_reservation(reservation_id: str) -> None:
+    """请求失败/未产生费用时释放预留占额。"""
+    if not reservation_id:
+        return
+    conn = await _reservation_conn()
+    try:
+        await conn.execute(
+            "UPDATE budget_reservations SET status='released' "
+            "WHERE id=? AND status='reserved'",
+            (reservation_id,),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+
+async def get_active_reserved_micros(project: str) -> int:
+    conn = await _reservation_conn()
+    try:
+        cur = await conn.execute(
+            "SELECT COALESCE(SUM(amount_micros),0) as t FROM budget_reservations "
+            "WHERE project=? AND status='reserved' AND expires_at>=?",
+            (project, time.time()),
+        )
+        return int((await cur.fetchone())["t"])
+    finally:
+        await conn.close()

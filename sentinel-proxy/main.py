@@ -12,18 +12,28 @@ from alerter.budget import check_and_alert
 from alerter.budget import close_client as close_alert_client
 from alerter.loop_guard import loop_guard
 from config import get_unpriced_stats
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from proxy.forwarder import close_client, forward_request, is_allowed_path
+from proxy.forwarder import (
+    close_client,
+    estimate_request_tokens,
+    estimate_reservation_micros,
+    forward_request,
+    is_allowed_path,
+)
+from proxy.rate_limit import check_and_acquire
 from tracker.db import (
     export_csv,
+    get_active_reserved_micros,
     get_budget,
     get_daily_cost_micros,
     get_monthly_cost_micros,
     get_recent_calls,
     get_stats,
     init_db,
+    release_reservation,
+    reserve_budget,
     setup_budget,
 )
 
@@ -85,15 +95,31 @@ async def lifespan(app: FastAPI):
     logger.info("AI Cost Sentinel 关闭")
 
 
-app = FastAPI(title="AI Cost Sentinel", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="AI Cost Sentinel", version="0.5.0", lifespan=lifespan)
 
 
-async def _stream_with_alert(generator, project: str):
+async def _stream_with_alert(generator, project: str, lease=None):
     try:
         async for chunk in generator:
             yield chunk
     finally:
+        if lease is not None:
+            lease.release()
         _fire_alert(project)
+
+
+def _rate_headers(remaining: dict) -> dict:
+    headers = {}
+    for key, val in (remaining or {}).items():
+        if val is not None:
+            headers[f"x-ratelimit-remaining-{key}"] = str(val)
+    return headers
+
+
+def _validate_project(project: str) -> str:
+    if not config.PROJECT_NAME_RE.match(project or ""):
+        raise HTTPException(status_code=422, detail=f"项目名非法: {project!r}（1-64 位字母/数字/_/-）")
+    return project
 
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
@@ -108,35 +134,6 @@ async def proxy_v1(request: Request, path: str):
         return JSONResponse(status_code=401, content={"error": "凭证无效或未映射到任何项目"})
     if request.headers.get("x-sentinel-project"):
         logger.debug("忽略客户端自报的 x-sentinel-project 请求头")
-
-    if config.BUDGET_MODE == "reject":
-        budget = await get_budget(project)
-        daily = await get_daily_cost_micros(project)
-        monthly = await get_monthly_cost_micros(project)
-        if budget["daily_limit_micros"] > 0 and daily >= budget["daily_limit_micros"]:
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "error": "预算超限：日预算已耗尽，请求被拒绝",
-                    "reason": "budget_exceeded",
-                    "scope": "daily",
-                    "daily_cost": round(daily / MICROS, 6),
-                    "daily_limit": budget["daily_limit"],
-                    "project": project,
-                },
-            )
-        if budget["monthly_limit_micros"] > 0 and monthly >= budget["monthly_limit_micros"]:
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "error": "预算超限：月预算已耗尽，请求被拒绝",
-                    "reason": "budget_exceeded",
-                    "scope": "monthly",
-                    "monthly_cost": round(monthly / MICROS, 6),
-                    "monthly_limit": budget["monthly_limit"],
-                    "project": project,
-                },
-            )
 
     session_id = request.headers.get("x-sentinel-session", "").strip()[:64]
     loop_hit, hit_count = loop_guard.check_and_record(
@@ -157,6 +154,45 @@ async def proxy_v1(request: Request, path: str):
             },
         )
 
+    est_input, est_output = estimate_request_tokens(body)
+    rate = check_and_acquire(project, est_input + est_output)
+    if not rate["ok"]:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": "请求过于频繁，已触发项目级限流",
+                "reason": "rate_limited",
+                "limit": rate["reason"],
+                "retry_after": rate["retry_after"],
+                "project": project,
+            },
+            headers={"retry-after": str(rate["retry_after"]), **_rate_headers(rate["remaining"])},
+        )
+    lease = rate["lease"]
+
+    reservation_id = ""
+    if config.BUDGET_MODE == "reject":
+        # 预留占额：并发请求在同一事务内串行判断，不再同时通过再一起超支。
+        # notify_only 模式不预留，行为与旧版一致（只告警）。
+        reservation = await reserve_budget(project, estimate_reservation_micros(body))
+        if not reservation["ok"]:
+            lease.release()
+            scope = reservation["scope"]
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": f"预算超限：{'日' if scope == 'daily' else '月'}预算已耗尽，请求被拒绝",
+                    "reason": "budget_exceeded",
+                    "scope": scope,
+                    "spent": round(reservation["spent_micros"] / MICROS, 6),
+                    "reserved": round(reservation["reserved_micros"] / MICROS, 6),
+                    "limit": round(reservation["limit_micros"] / MICROS, 6),
+                    "project": project,
+                },
+                headers=_rate_headers(rate["remaining"]),
+            )
+        reservation_id = reservation["reservation_id"]
+
     try:
         result = await forward_request(
             method=request.method,
@@ -165,10 +201,13 @@ async def proxy_v1(request: Request, path: str):
             body=body,
             query_params=str(request.query_params) if request.query_params else "",
             project=project,
+            reservation_id=reservation_id,
         )
-    except Exception as e:
+    except Exception:
         # 细节只进日志，不回给客户端
         logger.exception("代理失败")
+        lease.release()
+        await release_reservation(reservation_id)
         return JSONResponse(status_code=502, content={"error": "上游请求失败"})
 
     if result.get("stream") is not None:
@@ -177,12 +216,14 @@ async def proxy_v1(request: Request, path: str):
         headers.setdefault("content-type", "text/event-stream")
         headers["cache-control"] = "no-cache"
         headers["x-sentinel-request-id"] = result["request_id"]
+        headers.update(_rate_headers(rate["remaining"]))
         return StreamingResponse(
-            _stream_with_alert(result["stream"], project),
+            _stream_with_alert(result["stream"], project, lease),
             status_code=result["status_code"],
             headers=headers,
         )
 
+    lease.release()
     # 异步触发预算告警（不阻塞响应）
     _fire_alert(project)
 
@@ -192,6 +233,7 @@ async def proxy_v1(request: Request, path: str):
     headers["x-sentinel-request-id"] = result["request_id"]
     if result.get("usage_source"):
         headers["x-sentinel-usage-source"] = result["usage_source"]
+    headers.update(_rate_headers(rate["remaining"]))
     return Response(
         content=result["body"],
         status_code=result["status_code"],
@@ -203,36 +245,51 @@ async def proxy_v1(request: Request, path: str):
 async def health():
     return {
         "status": "ok",
-        "version": "0.4.0",
+        "version": "0.5.0",
         "budget_mode": config.BUDGET_MODE,
         "admin_auth": bool(config.ADMIN_TOKEN),
         "project_mapping": bool(config.PROJECTS_MAP),
         "anonymous_mode": config.anonymous_mode(),
         "unpriced_requests": get_unpriced_stats(),
+        "timezone": config.TIMEZONE,
+        "rate_limit": {
+            "rpm": config.RATE_LIMIT_RPM,
+            "tpm": config.RATE_LIMIT_TPM,
+            "concurrency": config.RATE_LIMIT_CONCURRENCY,
+            "scope": "single-process",
+        },
     }
 
 
 @app.get("/sentinel/stats")
-async def stats(project: str = "default", days: int = 30, _: bool = Depends(verify_admin)):
+async def stats(project: str = "default", days: int = Query(30, ge=1, le=365), _: bool = Depends(verify_admin)):
+    _validate_project(project)
     data = await get_stats(project, days)
     budget = await get_budget(project)
     return {**data, "budget": budget, "unpriced_requests": get_unpriced_stats()}
 
 
 @app.get("/sentinel/calls")
-async def calls(limit: int = 50, project: str = None, _: bool = Depends(verify_admin)):
+async def calls(limit: int = Query(50, ge=1, le=1000), project: str = None, _: bool = Depends(verify_admin)):
+    if project:
+        _validate_project(project)
     data = await get_recent_calls(limit, project)
     return {"calls": data}
 
 
 @app.post("/sentinel/budget")
 async def set_budget(project: str = "default", daily: float = 5.0, monthly: float = 50.0, _: bool = Depends(verify_admin)):
-    await setup_budget(project, daily, monthly)
+    _validate_project(project)
+    try:
+        await setup_budget(project, daily, monthly)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"status": "ok", "project": project, "daily": daily, "monthly": monthly}
 
 
 @app.get("/sentinel/budget")
 async def budget_status(project: str = "default", _: bool = Depends(verify_admin)):
+    _validate_project(project)
     budget = await get_budget(project)
     daily = await get_daily_cost_micros(project)
     monthly = await get_monthly_cost_micros(project)
@@ -242,13 +299,16 @@ async def budget_status(project: str = "default", _: bool = Depends(verify_admin
         "monthly_cost_micros": monthly,
         "daily_cost": daily / MICROS,
         "monthly_cost": monthly / MICROS,
+        "reserved_micros": await get_active_reserved_micros(project),
+        "timezone": config.TIMEZONE,
         "daily_pct": round(daily / budget["daily_limit_micros"] * 100, 1) if budget["daily_limit_micros"] > 0 else 0,
         "monthly_pct": round(monthly / budget["monthly_limit_micros"] * 100, 1) if budget["monthly_limit_micros"] > 0 else 0,
     }
 
 
 @app.get("/sentinel/export/csv")
-async def export(project: str = "default", days: int = 30, _: bool = Depends(verify_admin)):
+async def export(project: str = "default", days: int = Query(30, ge=1, le=365), _: bool = Depends(verify_admin)):
+    _validate_project(project)
     csv_data = await export_csv(project, days)
     return Response(
         content=csv_data,
@@ -258,7 +318,8 @@ async def export(project: str = "default", days: int = 30, _: bool = Depends(ver
 
 
 @app.get("/sentinel/compare")
-async def compare(project: str = "default", days: int = 30, _: bool = Depends(verify_admin)):
+async def compare(project: str = "default", days: int = Query(30, ge=1, le=365), _: bool = Depends(verify_admin)):
+    _validate_project(project)
     data = await get_stats(project, days)
     return {"models": data["by_model"]}
 

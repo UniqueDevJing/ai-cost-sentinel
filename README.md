@@ -9,7 +9,7 @@
 支持 OpenAI、DeepSeek、Qwen、Claude 等所有 OpenAI 兼容接口。
 
 [![CI](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml/badge.svg)](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml)
-[![Tests](https://img.shields.io/badge/tests-95%20passed-brightgreen.svg)](#测试与质量)
+[![Tests](https://img.shields.io/badge/tests-111%20passed-brightgreen.svg)](#测试与质量)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-proxy-009688.svg)](https://fastapi.tiangolo.com/)
@@ -178,10 +178,12 @@ flowchart TB
 | 上游 usage 自动开启 | 稳定 | 总是注入 `stream_options.include_usage=true`；客户端没要 usage 时剥离 usage-only 帧 |
 | 用量估算兜底 | 稳定 | 上游不给 usage 时本地估算，记录 `usage_source=estimated` 不伪装真实账单 |
 | 按项目拆分 | 稳定 | `SENTINEL_PROJECTS` / `SENTINEL_PROJECTS_FILE` 凭证映射；未配置时见数据面鉴权（匿名/BYOK 归 `default`） |
-| 日/月预算 | 稳定 | 默认 `notify_only`（只告警）；`SENTINEL_BUDGET_MODE=reject` 超限返回 422 |
+| 日/月预算 | 稳定 | 默认 `notify_only`（只告警）；`reject` 模式先按估算金额预留占额（reserve→commit/release，SQLite 事务串行判断），并发不一起超支，超限 422 |
+| 项目级限流 | 稳定 | RPM/TPM/并发三维（默认关，0=不限），超限 429 + `Retry-After` + `x-ratelimit-remaining-*`；单进程内存滑窗，多进程不共享计数 |
+| 时区切日 | 稳定 | `SENTINEL_TIMEZONE`（默认 `Asia/Shanghai`）决定日/月预算划界，存储仍为 UTC |
 | Webhook 告警 | 稳定 | 同项目同阈值冷却窗口（默认 3600s）防告警风暴 |
 | 管理接口鉴权 | 稳定 | 未配置 `SENTINEL_ADMIN_TOKEN` 时一律 403；比较用 `hmac.compare_digest` |
-| 外置定价表 | 稳定 | `pricing.json`：精确键 → 前缀（长的优先）→ 正则；缺价记零成本并计数 |
+| 外置定价表 | 稳定 | `pricing.json`：`overrides` 人工价 → 精确键 → 前缀 → 正则；含 `cached_input`/`cache_creation`/分档 tiers；缺价记零成本并计数；同步脚本 `--dry-run` 预览 diff 且不覆盖 overrides |
 | CSV 导出 / 模型对比 | 稳定 | `/sentinel/export/csv`、`/sentinel/compare` |
 | Streamlit 仪表盘 | 稳定 | 趋势、按模型分布、预算水位（超 80% 预警 / 100% 超支） |
 | 健康检查 | 稳定 | `GET /sentinel/health` 无需鉴权，返回版本、模式与配置状态 |
@@ -201,8 +203,15 @@ flowchart TB
 | `SENTINEL_WEBHOOK_URL` | 空 | 告警推送地址（留空则不推送） |
 | `SENTINEL_ALERT_COOLDOWN` | `3600` | 同项目同阈值告警冷却窗口（秒） |
 | `SENTINEL_ALLOW_ANONYMOUS` | `0`（关） | 数据面匿名放行开关；配了上游 Key 又未配项目映射时默认拒绝无凭证请求（401），仅可信内网才设 `1` |
+| `SENTINEL_TIMEZONE` | `Asia/Shanghai` | 日/月预算与统计的切日时区（IANA 名，非法回退 UTC 并打 ERROR） |
+| `SENTINEL_RATE_LIMIT_RPM` / `_TPM` / `_CONCURRENCY` | `0`（不限） | 项目级限流：每分钟请求数 / 估算 token 数 / 在途并发；单进程计数 |
+| `SENTINEL_RATE_LIMITS` | 空 | 按项目覆盖限流的 JSON：`{"team-a": {"rpm": 60, "tpm": 100000, "concurrency": 4}}` |
+| `SENTINEL_RESERVATION_TTL` | `1800` | reject 模式预算预留的过期秒数（防进程崩溃占额泄漏） |
+| `SENTINEL_RESERVE_DEFAULT_OUTPUT_TOKENS` | `1024` | 请求未带 `max_tokens` 时预留估算的输出 token |
 | `DB_PATH` | `sentinel-proxy/sentinel.db` | SQLite 库路径（代理与仪表盘共用；Docker 下为 `/data/sentinel.db`） |
 
+> `reject` 模式按「估算输入 + `max_tokens`（封顶 32768）」预留占额，实际成本落账后提交预留；
+> 估算偏大时可能提前拒绝（宁可早拒不超支），可调 `SENTINEL_RESERVE_*` 或让客户端带准确的 `max_tokens`。
 > 切到 `reject` 之前请先用 `POST /sentinel/budget` 为每个项目显式设置日/月预算：
 > 没有预算记录时服务按内置默认值（日 $5 / 月 $50）判断，直接切 `reject` 可能把正常流量拦在 $5/天。
 
@@ -318,10 +327,10 @@ streamlit run dashboard/app.py   # → http://localhost:8501
 
 | 套件 | 规模 | 运行方式 |
 |---|:---:|---|
-| Mock + 回归 + 网关增强 + P0 安全（CI 门禁） | 95 用例 | `python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_gateway_enhancements.py tests/test_p0_security.py -v` |
+| Mock + 回归 + 网关增强 + P0 安全 + P1 预算/限流（CI 门禁） | 111 用例 | `python -m pytest tests/test_mock.py tests/test_fixes.py tests/test_gateway_enhancements.py tests/test_p0_security.py tests/test_p1_budget_ratelimit.py -v` |
 | 集成测试（默认跳过） | 6 用例 | `SENTINEL_INTEGRATION=1 python -m pytest tests/test_sentinel.py -v`（需真实 API Key 与本地代理） |
 
-- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 95 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **95 passed / 6 skipped**（集成测试默认跳过）。
+- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 111 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **111 passed / 6 skipped**（集成测试默认跳过）。
 - 回归测试覆盖：流式真透传、SSE 残帧解析、`include_usage` 注入与 usage-only 帧剥离、估算兜底标记、管理鉴权 403/`compare_digest`、凭证→项目解析与 `x-sentinel-*` 头剥离、外置定价表与缺价计数、micro-USD 记账与迁移、422 预算拦截、告警冷却。
 
 ## 已知限制
@@ -345,7 +354,7 @@ ai-cost-sentinel/
 │   ├── tracker/db.py          #   SQLite（WAL）: calls + budgets, micro-USD
 │   └── alerter/budget.py      #   预算判定与 Webhook 告警（冷却）
 ├── dashboard/                 # Streamlit 成本仪表盘
-├── tests/                     # 95 个 CI 用例 + 6 个集成测试（默认跳过）
+├── tests/                     # 111 个 CI 用例 + 6 个集成测试（默认跳过）
 ├── docs/assets/flow.svg       # README 动效数据流图
 ├── docker-compose.yml         # 代理 + 仪表盘一键部署
 ├── .env.example               # 全部环境变量说明

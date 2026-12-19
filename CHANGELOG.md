@@ -18,6 +18,9 @@
   502 `calls` 记录并附带归因、释放预算预留，客户端仍只收到通用 502
 - README 测试矩阵、徽章与 `.env.example` 补齐（136 passed / 6 skipped，
   补充 loop guard 与预留封顶环境变量说明）
+- 新增 `SENTINEL_INJECT_STREAM_USAGE`（默认开）：置 0 时流式请求不注入
+  `stream_options.include_usage` 且原样透传上游帧，兼容拒绝该字段的老版本
+  OpenAI 兼容网关；`/sentinel/health` 暴露 `inject_stream_usage`
 
 ## [0.6.0] - 2026-12-19
 

@@ -270,6 +270,7 @@ async def health():
         "admin_auth": bool(config.ADMIN_TOKEN),
         "project_mapping": bool(config.PROJECTS_MAP),
         "anonymous_mode": config.anonymous_mode(),
+        "inject_stream_usage": config.INJECT_STREAM_USAGE,
         "unpriced_requests": get_unpriced_stats(),
         "timezone": config.TIMEZONE,
         "pricing_version": config.pricing_version(),

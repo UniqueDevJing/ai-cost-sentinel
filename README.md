@@ -9,7 +9,7 @@
 支持 OpenAI、DeepSeek、Qwen、Claude 等所有 OpenAI 兼容接口。
 
 [![CI](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml/badge.svg)](https://github.com/UniqueDevJing/ai-cost-sentinel/actions/workflows/python-test.yml)
-[![Tests](https://img.shields.io/badge/tests-136%20passed-brightgreen.svg)](#测试与质量)
+[![Tests](https://img.shields.io/badge/tests-139%20passed-brightgreen.svg)](#测试与质量)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![FastAPI](https://img.shields.io/badge/FastAPI-proxy-009688.svg)](https://fastapi.tiangolo.com/)
@@ -195,6 +195,7 @@ flowchart TB
 | `UPSTREAM_BASE_URL` | `https://api.openai.com/v1` | 被代理的上游 API 地址 |
 | `UPSTREAM_API_KEY` | 空 | 上游密钥（如上游本身需要鉴权） |
 | `UPSTREAM_TIMEOUT` | `120` | 上游请求超时（秒） |
+| `SENTINEL_INJECT_STREAM_USAGE` | `1`（开） | 流式请求注入 `stream_options.include_usage=true`；老网关不认该字段返回 400 时设 `0` 关闭（此时用量多按本地估算） |
 | `SENTINEL_ADMIN_TOKEN` | 空 | `/sentinel/*` 管理端点 Bearer Token；留空 = 全部 403 |
 | `SENTINEL_BUDGET_MODE` | `notify_only` | `notify_only` 仅告警；`reject` 超预算拒绝（422） |
 | `SENTINEL_PROJECTS` | 空 | JSON 字符串：`{"sk-team-a-xxx": "team-a"}` |
@@ -364,12 +365,13 @@ streamlit run dashboard/app.py   # → http://localhost:8501
 | `tests/test_p1_budget_ratelimit.py` | 16 | 预算预留并发、项目级限流、pricing override/tier、时区切日、参数校验 |
 | `tests/test_p1_forwarder_resilience.py` | 4 | CRLF SSE 帧解析与切断、流式 usage 剥离、上游失败 502 落账与预留释放 |
 | `tests/test_p2_rollups_attribution.py` | 11 | daily_rollups、保留期清理、归因分桶、预计耗尽、多阈值告警 |
+| `tests/test_p2_stream_usage_toggle.py` | 3 | 关闭 `include_usage` 注入时请求原样透传、usage 保留/估算标记、health 暴露开关 |
 | `tests/test_pricing_config.py` | 4 | 价格表路径空串回退、启动 fail-fast、health pricing_rules |
 | `tests/test_dashboard_data.py` | 6 | 只读连接、缺库/缺表、密码比较、时区切日、总览聚合与 CSV |
-| CI 门禁合计 | **136 用例** | `.github/workflows/python-test.yml` 在 Python 3.10 / 3.11 / 3.12 上全量运行 |
+| CI 门禁合计 | **139 用例** | `.github/workflows/python-test.yml` 在 Python 3.10 / 3.11 / 3.12 上全量运行 |
 | 集成测试（默认跳过） | 6 用例 | `SENTINEL_INTEGRATION=1 python -m pytest tests/test_sentinel.py -v`（需真实 API Key 与本地代理） |
 
-- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 136 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **136 passed / 6 skipped**（集成测试默认跳过）。
+- CI（`.github/workflows/python-test.yml`）在 **Python 3.10 / 3.11 / 3.12** 三版本矩阵上运行：语法检查 → 导入验证 → 139 个测试（不触网）。全量 `python -m pytest tests/ -q` 为 **139 passed / 6 skipped**（集成测试默认跳过）。
 - 回归测试覆盖：流式真透传（LF/CRLF 帧）、SSE 残帧解析、`include_usage` 注入与 usage-only 帧剥离、上游连接失败 502 落账与预留释放、估算兜底标记、管理鉴权 403/`compare_digest`、凭证→项目解析与 `x-sentinel-*` 头剥离、外置定价表回退/启动校验/缺价计数、micro-USD 记账与迁移、422 预算拦截、告警冷却、仪表盘只读数据层。
 
 ## 已知限制
@@ -393,7 +395,7 @@ ai-cost-sentinel/
 │   ├── tracker/db.py          #   SQLite（WAL）: calls + budgets, micro-USD
 │   └── alerter/budget.py      #   预算判定与 Webhook 告警（冷却）
 ├── dashboard/                 # Streamlit 成本仪表盘
-├── tests/                     # 136 个 CI 用例 + 6 个集成测试（默认跳过）
+├── tests/                     # 139 个 CI 用例 + 6 个集成测试（默认跳过）
 ├── docs/assets/flow.svg       # README 动效数据流图
 ├── docker-compose.yml         # 代理 + 仪表盘一键部署
 ├── .env.example               # 全部环境变量说明
